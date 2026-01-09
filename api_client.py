@@ -172,6 +172,31 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
 
                 # Успешный ответ
                 content = response.choices[0].message.content
+
+                # Проверка на пустой контент (возможна фильтрация провайдером)
+                if not content or not content.strip():
+                    total_tokens = response.usage.total_tokens if response.usage else 0
+                    logger.warning(
+                        f"API returned empty content: {prepared_data.smart_article}, "
+                        f"tokens={total_tokens} (possible content filter or truncation)"
+                    )
+                    return APICallResult(
+                        success=False,
+                        error="Empty content from API (possible content filter or truncation)",
+                        raw_response={
+                            "id": response.id,
+                            "model": response.model,
+                            "usage": {
+                                "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
+                                "completion_tokens": response.usage.completion_tokens if response.usage else 0,
+                                "total_tokens": total_tokens,
+                            },
+                            "content": None,
+                            "error": "empty_content",
+                        },
+                        retry_count=retry_count,
+                    )
+
                 raw_response = {
                     "id": response.id,
                     "model": response.model,

@@ -221,7 +221,9 @@ def _compress_image(
     max_size: int = AGENT1_IMAGE_MAX_SIZE,
     quality: int = AGENT1_IMAGE_QUALITY,
 ) -> bytes:
-    """Сжатие изображения до заданного размера.
+    """@alg: agent-1/compress-images
+
+    Сжатие изображения до заданного размера.
 
     Алгоритм:
     1. Открыть изображение через PIL

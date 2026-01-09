@@ -8,7 +8,7 @@
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Set
+from typing import Dict, List, Pattern
 
 from src.config import (
     AGENT1_KEYWORD_FILTER_ENABLED,
@@ -87,37 +87,51 @@ def _combine_text_fields(listing: PreparedListing) -> str:
     return " ".join(parts)
 
 
-def _prepare_keywords() -> Set[str]:
-    """Подготовка множества нормализованных keywords для быстрого поиска."""
-    keywords: Set[str] = set()
+def _prepare_keywords() -> Dict[str, Pattern[str]]:
+    """Подготовка словаря keyword -> compiled regex pattern.
 
-    # Русские keywords
-    for kw in AGENT1_KEYWORDS_RU:
+    Используем word boundary (\b) для поиска ЦЕЛЫХ слов, а не подстрок.
+    Это предотвращает ложные срабатывания:
+    - "бу" не найдётся в "будет", "любую", "свободный"
+    - "used" не найдётся в "reused", "unused", "caused"
+
+    Паттерны прекомпилированы для производительности.
+    """
+    patterns: Dict[str, Pattern[str]] = {}
+
+    all_keywords = list(AGENT1_KEYWORDS_RU) + list(AGENT1_KEYWORDS_EN)
+
+    for kw in all_keywords:
         normalized = _normalize_text(kw)
         if normalized:
-            keywords.add(normalized)
+            # Word boundary для поиска целых слов
+            # re.UNICODE обеспечивает корректную работу \b с кириллицей
+            pattern = re.compile(
+                r'\b' + re.escape(normalized) + r'\b',
+                re.UNICODE | re.IGNORECASE
+            )
+            patterns[normalized] = pattern
 
-    # Английские keywords
-    for kw in AGENT1_KEYWORDS_EN:
-        normalized = _normalize_text(kw)
-        if normalized:
-            keywords.add(normalized)
-
-    return keywords
+    return patterns
 
 
-def _find_keyword(text: str, keywords: Set[str]) -> str | None:
+def _find_keyword(text: str, keyword_patterns: Dict[str, Pattern[str]]) -> str | None:
     """Поиск первого keyword в тексте.
 
-    Проверяет как подстроку (не целое слово).
+    Проверяет как ЦЕЛОЕ СЛОВО (word boundary), а не подстроку.
+
+    Примеры:
+    - "б/у" найдётся в "это б/у товар" ✓
+    - "бу" НЕ найдётся в "будет в наличии" ✓ (нет ложного срабатывания)
+    - "used" НЕ найдётся в "reused parts" ✓ (нет ложного срабатывания)
 
     Returns:
         Найденный keyword или None
     """
     text_normalized = _normalize_text(text)
 
-    for keyword in keywords:
-        if keyword in text_normalized:
+    for keyword, pattern in keyword_patterns.items():
+        if pattern.search(text_normalized):
             return keyword
 
     return None
@@ -155,10 +169,10 @@ def filter_by_keywords(
         logger.debug(f"filter_by_keywords({smart_article}): фильтр отключён, пропуск")
         return result
 
-    # Подготавливаем keywords один раз
-    keywords = _prepare_keywords()
+    # Подготавливаем keyword patterns один раз (прекомпилированные regex)
+    keyword_patterns = _prepare_keywords()
 
-    if not keywords:
+    if not keyword_patterns:
         result.passed = listings
         logger.warning(f"filter_by_keywords({smart_article}): пустой список keywords")
         return result
@@ -168,8 +182,8 @@ def filter_by_keywords(
         # Объединяем текстовые поля
         combined_text = _combine_text_fields(listing)
 
-        # Ищем keyword
-        found_keyword = _find_keyword(combined_text, keywords)
+        # Ищем keyword (word boundary, не substring!)
+        found_keyword = _find_keyword(combined_text, keyword_patterns)
 
         if found_keyword:
             # Нашли keyword — добавляем в rejected

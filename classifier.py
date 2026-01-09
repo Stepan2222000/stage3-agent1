@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from src.config import AGENT1_SEMAPHORE
+from src.config import AGENT1_MIN_ORIGINAL_COUNT, AGENT1_SEMAPHORE
 from src.models.agent1 import Agent1Result, PreparedData
 from src.models.base import ArticleResult
 from src.stages.agent1.api_client import APIFatalError, call_qwen_model
@@ -154,6 +154,20 @@ async def classify_article(
             + (f", {keyword_rejected_count} отфильтровано по keywords" if keyword_rejected_count else "")
         )
 
+        # EXIT: Все объявления отфильтрованы по keywords (без фото + б/у/подделки)
+        # Не вызываем модель, сразу возвращаем результат с reject_reason
+        if not dedup_result.originals:
+            logger.warning(
+                f"Agent 1 REJECT {smart_article}: все объявления отфильтрованы "
+                f"(keyword={keyword_rejected_count}, no_photo={len(prepare_result.listings_no_photos)})"
+            )
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                prepared_data=prepared_data,
+                reject_reason="all_filtered_out",
+            )
+
         # Если call_model=False, возвращаем только prepared_data (для тестов)
         if not call_model:
             return ClassificationResult(
@@ -226,6 +240,31 @@ async def classify_article(
         # Шаг 5: Обработка результатов (2.12-2.16)
         processing_result = process_classification(parse_result, prepared_data)
 
+        # Шаг 5.5: Проверка минимума оригиналов (AGENT1_MIN_ORIGINAL_COUNT = 5)
+        # Артикул с недостаточным количеством оригиналов отклоняется
+        if processing_result.insufficient_originals:
+            logger.warning(
+                f"Agent 1 REJECT {smart_article}: insufficient_originals "
+                f"(count={processing_result.original_count}, min={AGENT1_MIN_ORIGINAL_COUNT})"
+            )
+            # Сохраняем результат в БД для анализа, но возвращаем REJECT
+            try:
+                agent1_result = await save_results(
+                    smart_article=smart_article,
+                    processing_result=processing_result,
+                    raw_response=raw_response,
+                )
+            except DBErrorExit:
+                agent1_result = None
+
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                prepared_data=prepared_data,
+                agent1_result=agent1_result,
+                reject_reason="insufficient_originals",
+            )
+
         # Шаг 6: Сохранение в БД (2.17)
         try:
             agent1_result = await save_results(
@@ -246,6 +285,13 @@ async def classify_article(
             )
 
         # Шаг 7: Успешное завершение (2.18)
+        # Диагностика: предупреждение если нет цены при наличии оригиналов
+        if agent1_result.min_price_rub is None and agent1_result.original_count > 0:
+            logger.warning(
+                f"Agent 1 WARNING {smart_article}: no valid price found "
+                f"despite {agent1_result.original_count} originals"
+            )
+
         logger.info(
             f"Agent 1 SUCCESS {smart_article}: "
             f"originals={agent1_result.original_count}, "
