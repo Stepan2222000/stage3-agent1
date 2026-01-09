@@ -56,6 +56,7 @@ class APICallResult:
     content: Optional[str] = None  # JSON строка ответа
     raw_response: Optional[Dict[str, Any]] = None  # Полный ответ для отладки
     error: Optional[str] = None
+    error_type: Optional[str] = None  # Класс исключения (APITimeoutError, RateLimitError и т.д.)
     retry_count: int = 0  # Сколько retry было сделано
 
 
@@ -240,6 +241,7 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
                     return APICallResult(
                         success=False,
                         error=f"{error_type}: {error_msg}",
+                        error_type=error_type,
                         retry_count=retry_count,
                     )
 

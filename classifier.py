@@ -32,7 +32,9 @@ from src.stages.agent1.processor import process_classification
 from src.stages.agent1.storage import (
     DBErrorExit,
     create_reject_result,
+    save_reject,
     save_results,
+    save_to_fallback_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -114,6 +116,16 @@ async def classify_article(
         except NoPhotosExit as e:
             # EXIT: Все объявления без фото
             logger.warning(f"Agent 1 REJECT {smart_article}: {e}")
+            # Сохраняем reject в БД
+            await save_reject(
+                smart_article=smart_article,
+                status="rejected",
+                error_category="data_quality",
+                reject_reason="no_photos",
+                error_message=f"Все {len(article_result.listings)} объявлений без фото",
+                avito_count=len(article_result.listings),
+                filtered_stats={"no_photo": len(article_result.listings)},
+            )
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
@@ -161,6 +173,27 @@ async def classify_article(
                 f"Agent 1 REJECT {smart_article}: все объявления отфильтрованы "
                 f"(keyword={keyword_rejected_count}, no_photo={len(prepare_result.listings_no_photos)})"
             )
+            # Группировка keyword_stats в категории
+            kw_stats = keyword_filter_result.keyword_stats
+            bu_count = sum(kw_stats.get(kw, 0) for kw in ["б/у", "бу"])
+            replica_count = sum(kw_stats.get(kw, 0) for kw in ["реплика", "копия", "aftermarket", "fake"])
+            other_count = keyword_rejected_count - bu_count - replica_count
+
+            # Сохраняем reject в БД
+            await save_reject(
+                smart_article=smart_article,
+                status="rejected",
+                error_category="data_quality",
+                reject_reason="all_filtered_out",
+                error_message=f"Все отфильтрованы: {keyword_rejected_count} keywords, {len(prepare_result.listings_no_photos)} без фото",
+                avito_count=len(article_result.listings),
+                filtered_stats={
+                    "no_photo": len(prepare_result.listings_no_photos),
+                    "keyword_bu": bu_count,
+                    "keyword_replica": replica_count,
+                    "keyword_other": other_count,
+                },
+            )
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
@@ -196,6 +229,18 @@ async def classify_article(
         if not api_result.success:
             # API вернул ошибку (не retryable)
             logger.error(f"Agent 1 API error {smart_article}: {api_result.error}")
+            # Сохраняем error в БД
+            await save_reject(
+                smart_article=smart_article,
+                status="error",
+                error_category="external_service",
+                reject_reason="api_error",
+                error_message=str(api_result.error),
+                avito_count=len(prepared_data.listings_for_model),
+                error_type=api_result.error_type,
+                retry_count=api_result.retry_count or 0,
+                raw_response=api_result.raw_response,
+            )
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
@@ -217,6 +262,16 @@ async def classify_article(
         except EmptyResponseExit as e:
             # REJECT: пустой ответ модели
             logger.warning(f"Agent 1 REJECT {smart_article}: empty response")
+            # Сохраняем error в БД
+            await save_reject(
+                smart_article=smart_article,
+                status="error",
+                error_category="model_error",
+                reject_reason="empty_model_response",
+                error_message="Модель вернула пустой массив listings",
+                avito_count=len(prepared_data.listings_for_model),
+                raw_response=raw_response,
+            )
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
@@ -228,6 +283,17 @@ async def classify_article(
         except ModelErrorExit as e:
             # REJECT: невалидный JSON
             logger.warning(f"Agent 1 REJECT {smart_article}: invalid response")
+            # Сохраняем error в БД
+            await save_reject(
+                smart_article=smart_article,
+                status="error",
+                error_category="model_error",
+                reject_reason="invalid_model_response",
+                error_message=str(e),
+                avito_count=len(prepared_data.listings_for_model),
+                error_type=type(e).__name__,
+                raw_response=raw_response,
+            )
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
@@ -273,8 +339,17 @@ async def classify_article(
                 raw_response=raw_response,
             )
         except DBErrorExit as e:
-            # REJECT: ошибка БД
+            # REJECT: ошибка БД — сохраняем в файловый fallback
             logger.error(f"Agent 1 REJECT {smart_article}: DB error")
+            save_to_fallback_file({
+                "smart_article": smart_article,
+                "status": "error",
+                "error_category": "infrastructure",
+                "reject_reason": "db_error",
+                "error_message": str(e),
+                "avito_count": processing_result.avito_count,
+                "original_count": processing_result.original_count,
+            })
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
