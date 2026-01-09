@@ -20,6 +20,30 @@ from src.models.agent1 import PreparedListing
 logger = logging.getLogger(__name__)
 
 
+# =============================================================================
+# Паттерны негации — НЕ должны вызывать фильтрацию
+# =============================================================================
+# Когда продавец пишет "не китай", "это не б/у" — это признак ОРИГИНАЛА,
+# а не подделки. Нужно пропускать такие объявления.
+
+NEGATION_PREFIXES: list[str] = [
+    "не ",        # "не китай", "не б/у"
+    "это не ",    # "это не копия"
+    "никакой ",   # "никакой китай"
+    "без ",       # редко, но "без дефектов" — ок
+    "нет ",       # "нет дефектов"
+]
+
+# Дополнительные паттерны для английского
+NEGATION_PREFIXES_EN: list[str] = [
+    "not ",       # "not china", "not used"
+    "no ",        # "no defect"
+    "never ",     # "never used"
+    "isn't ",     # "isn't fake"
+    "not a ",     # "not a replica"
+]
+
+
 @dataclass
 class KeywordFilterResult:
     """Результат keyword-фильтрации."""
@@ -115,15 +139,47 @@ def _prepare_keywords() -> Dict[str, Pattern[str]]:
     return patterns
 
 
+def _is_negated(text: str, match_start: int, keyword: str) -> bool:
+    """Проверка, является ли найденное слово частью негации.
+
+    Смотрим N символов ДО найденного keyword.
+    Если перед ним стоит "не ", "это не " и т.д. — это негация.
+
+    Args:
+        text: Нормализованный текст (lowercase)
+        match_start: Позиция начала найденного keyword
+        keyword: Найденное keyword (для логирования)
+
+    Returns:
+        True если это негация (НЕ нужно фильтровать)
+    """
+    # Берём контекст: 15 символов до keyword (достаточно для "никакой ")
+    context_start = max(0, match_start - 15)
+    context = text[context_start:match_start]
+
+    # Проверяем все паттерны негации (русские и английские)
+    all_negations = NEGATION_PREFIXES + NEGATION_PREFIXES_EN
+
+    for neg in all_negations:
+        if context.endswith(neg):
+            logger.debug(f"Negation detected: '{neg}' before '{keyword}'")
+            return True
+
+    return False
+
+
 def _find_keyword(text: str, keyword_patterns: Dict[str, Pattern[str]]) -> str | None:
-    """Поиск первого keyword в тексте.
+    """Поиск первого keyword в тексте С УЧЁТОМ НЕГАЦИЙ.
 
     Проверяет как ЦЕЛОЕ СЛОВО (word boundary), а не подстроку.
+    ВАЖНО: Пропускает keywords если перед ними стоит негация ("не ", "это не " и т.д.)
 
     Примеры:
     - "б/у" найдётся в "это б/у товар" ✓
     - "бу" НЕ найдётся в "будет в наличии" ✓ (нет ложного срабатывания)
-    - "used" НЕ найдётся в "reused parts" ✓ (нет ложного срабатывания)
+    - "китай" НЕ найдётся в "не китай" ✓ (негация!)
+    - "used" НЕ найдётся в "never used" ✓ (негация!)
+    - "китай" НАЙДЁТСЯ в "китайский аналог" ✓
 
     Returns:
         Найденный keyword или None
@@ -131,7 +187,12 @@ def _find_keyword(text: str, keyword_patterns: Dict[str, Pattern[str]]) -> str |
     text_normalized = _normalize_text(text)
 
     for keyword, pattern in keyword_patterns.items():
-        if pattern.search(text_normalized):
+        match = pattern.search(text_normalized)
+        if match:
+            # Проверяем, не является ли это негацией
+            if _is_negated(text_normalized, match.start(), keyword):
+                # Это негация — продолжаем искать другие keywords
+                continue
             return keyword
 
     return None

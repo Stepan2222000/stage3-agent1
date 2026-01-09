@@ -16,11 +16,11 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from src.config import AGENT1_MIN_ORIGINAL_COUNT, AGENT1_SEMAPHORE
+from src.config import AGENT1_MIN_ORIGINAL_COUNT
 from src.models.agent1 import Agent1Result, PreparedData
 from src.models.base import ArticleResult
 from src.stages.agent1.api_client import APIFatalError, call_qwen_model
-from src.stages.agent1.deduplication import deduplicate_by_hash
+from src.stages.agent1.deduplication import deduplicate_by_hash, deduplicate_by_seller
 from src.stages.agent1.parser import (
     EmptyResponseExit,
     ModelErrorExit,
@@ -38,21 +38,6 @@ from src.stages.agent1.storage import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Глобальный семафор для ограничения параллельной обработки артикулов
-_semaphore: Optional[asyncio.Semaphore] = None
-_semaphore_lock = asyncio.Lock()
-
-
-async def _get_semaphore() -> asyncio.Semaphore:
-    """Ленивая инициализация глобального семафора."""
-    global _semaphore
-    if _semaphore is None:
-        async with _semaphore_lock:
-            if _semaphore is None:
-                _semaphore = asyncio.Semaphore(AGENT1_SEMAPHORE)
-                logger.info(f"Agent 1 семафор инициализирован: {AGENT1_SEMAPHORE} параллельных артикулов")
-    return _semaphore
 
 
 @dataclass
@@ -146,29 +131,40 @@ async def classify_article(
         # Шаг 2: Хеш-дедупликация (2.3)
         dedup_result = deduplicate_by_hash(listings_for_dedup)
 
+        # Шаг 2.5: Дедупликация по продавцу (ДО модели)
+        # Один продавец + один артикул = одна запчасть → экономия токенов
+        seller_dedup_result = deduplicate_by_seller(
+            listings=dedup_result.originals,
+            smart_article=smart_article,
+        )
+
         # Формируем PreparedData
         prepared_data = PreparedData(
             smart_article=smart_article,
-            listings_for_model=dedup_result.originals,
+            listings_for_model=seller_dedup_result.originals,  # После seller-dedup
             dedup_map=dedup_result,
             listings_no_photos=prepare_result.listings_no_photos,
             total_images=prepare_result.total_images,
             original_images=prepare_result.original_images,  # Несжатые фото для reference
             keyword_rejected=keyword_filter_result.reasons,  # ID -> причина (например "Keyword: б/у")
             keyword_rejected_listings=keyword_filter_result.rejected,  # Полные данные для price/seller
+            seller_duplicates=seller_dedup_result.duplicates,  # duplicate_id -> original_id
+            seller_duplicates_count=seller_dedup_result.duplicates_count,
         )
 
         keyword_rejected_count = len(keyword_filter_result.rejected)
+        seller_dup_count = seller_dedup_result.duplicates_count
         logger.info(
             f"Agent 1 prepared {smart_article}: "
-            f"{len(dedup_result.originals)} объявлений для модели, "
+            f"{len(seller_dedup_result.originals)} объявлений для модели, "
             f"{prepared_data.total_images} фото"
             + (f", {keyword_rejected_count} отфильтровано по keywords" if keyword_rejected_count else "")
+            + (f", {seller_dup_count} дубликатов по продавцу" if seller_dup_count else "")
         )
 
-        # EXIT: Все объявления отфильтрованы по keywords (без фото + б/у/подделки)
+        # EXIT: Все объявления отфильтрованы (без фото + б/у/подделки + дубликаты)
         # Не вызываем модель, сразу возвращаем результат с reject_reason
-        if not dedup_result.originals:
+        if not seller_dedup_result.originals:
             logger.warning(
                 f"Agent 1 REJECT {smart_article}: все объявления отфильтрованы "
                 f"(keyword={keyword_rejected_count}, no_photo={len(prepare_result.listings_no_photos)})"

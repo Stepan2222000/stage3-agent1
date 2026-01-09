@@ -1,8 +1,11 @@
 """
 Обработка результатов классификации от модели.
 
-Объединяет 4 уровня дедупликации, выбирает эталонные фото,
+Объединяет уровни дедупликации (1, 2, 4), выбирает эталонные фото,
 вычисляет минимальную цену, подсчитывает оригиналы.
+
+ПРИМЕЧАНИЕ: Уровень 3 (seller dedup) теперь выполняется ДО модели
+в classifier.py для экономии токенов.
 """
 
 import logging
@@ -13,7 +16,6 @@ from typing import Dict, List, Optional, Set, Tuple
 from src.config import AGENT1_MIN_ORIGINAL_COUNT
 from src.models.agent1 import (
     ClassifiedListing,
-    DeduplicationMap,
     DuplicateGroup,
     ModelResponse,
     PreparedData,
@@ -175,20 +177,21 @@ def detect_visual_duplicates(
 ) -> Tuple[List[DuplicateGroup], Dict[str, str]]:
     """@alg: agent-1/detect-visual-duplicates
 
-    Объединение 4 уровней дедупликации в единый граф.
+    Объединение уровней дедупликации в единый граф.
 
-    Уровни:
+    Уровни (после модели):
     1. Хеш-дубликаты (из 2.3, в dedup_map.duplicates)
     2. Визуальные дубликаты (из ответа модели, поле duplicate_of)
-    3. Дубликаты по продавцу (программно: один seller + один articulum)
     4. Текстовые дубликаты (из ответа модели, включены в duplicate_of)
+
+    ПРИМЕЧАНИЕ: Уровень 3 (seller dedup) теперь выполняется ДО модели
+    в classifier.py для экономии токенов.
 
     Алгоритм:
     1. Инициализировать Union-Find со всеми ID
     2. Добавить связи хеш-дубликатов
     3. Добавить связи из duplicate_of (визуальные + текстовые)
-    4. Добавить связи по продавцу
-    5. Для каждой группы выбрать оригинал с минимальной ценой
+    4. Для каждой группы выбрать оригинал с минимальной ценой
 
     Валидация duplicate_of:
     - Если duplicate_of указывает на несуществующий ID — WARNING, игнорируем
@@ -229,24 +232,8 @@ def detect_visual_duplicates(
             if item_id in valid_ids:
                 uf.union(item_id, dup_of)
 
-    # Уровень 3: Дубликаты по продавцу
-    # Группируем по (seller_name, articulum)
-    seller_groups: Dict[Tuple[str, str], List[str]] = defaultdict(list)
-
-    for item_id, cl in classified.items():
-        if cl.seller_name:
-            # Используем articulum из prepared_data
-            articulum = prepared_data.smart_article
-            key = (cl.seller_name, articulum)
-            seller_groups[key].append(item_id)
-
-    # Объединяем объявления от одного продавца
-    for (seller, articulum), group_ids in seller_groups.items():
-        if len(group_ids) > 1:
-            # Объединяем все в одну группу
-            first_id = group_ids[0]
-            for other_id in group_ids[1:]:
-                uf.union(first_id, other_id)
+    # Уровень 3: Seller dedup теперь выполняется ДО модели (в classifier.py)
+    # Здесь ничего не делаем — дубликаты по продавцу уже отфильтрованы
 
     # Получаем финальные группы
     raw_groups = uf.get_groups()
@@ -316,9 +303,9 @@ def select_reference_photos(
     - image_order должен быть валидным
     - Объявление должно быть оригиналом
 
-    Fallback:
-    - Если reference_photos пусты или невалидны
-    - Берём первое фото первого оригинала
+    Fallback: ОТКЛЮЧЁН
+    - Если модель вернула пустой массив, не ищем fallback
+    - Пустой результат означает: оригиналов < MIN_ORIGINAL_COUNT или нет валидных фото
 
     Args:
         model_response: Ответ модели с reference_photos
@@ -358,21 +345,16 @@ def select_reference_photos(
 
         reference_photos.append(photo_index[key])
 
-    # Fallback: если нет валидных эталонных фото
+    # Fallback ОТКЛЮЧЁН:
+    # Если модель вернула пустой массив, значит либо:
+    # - оригиналов < MIN_ORIGINAL_COUNT (артикул будет отклонён)
+    # - нет валидных фото среди оригиналов
+    # В обоих случаях не нужно искать fallback
     if not reference_photos:
-        logger.warning("No valid reference_photos, using fallback")
-        warnings.append("Fallback: используем первое фото первого оригинала")
-
-        # Находим первый оригинал
-        for listing in prepared_data.listings_for_model:
-            item_id = listing.avito_item_id
-            if item_id in classified and classified[item_id].is_original:
-                if listing.images:
-                    # Берём первое фото
-                    key = (item_id, listing.images[0].image_order)
-                    if key in photo_index:
-                        reference_photos.append(photo_index[key])
-                        break
+        logger.info(
+            "No reference_photos from model "
+            "(expected for insufficient_originals or no valid photos)"
+        )
 
     logger.info(f"Reference photos: {len(reference_photos)} фото выбрано")
     if warnings:
@@ -475,9 +457,9 @@ def process_classification(
     Объединяет все шаги обработки:
     1. classify_listings
     2. detect_visual_duplicates
-    3. select_reference_photos
+    3. count_unique_originals — СНАЧАЛА подсчёт
     4. calculate_min_price
-    5. count_unique_originals
+    5. select_reference_photos — ПОТОМ выбор фото (только если достаточно оригиналов)
 
     Args:
         parse_result: Результат парсинга JSON
@@ -495,23 +477,30 @@ def process_classification(
     # Шаг 1: Классификация
     classified = classify_listings(model_response, prepared_data)
 
-    # Шаг 2: Объединение дубликатов
+    # Шаг 2: Объединение дубликатов (уровни 1, 2, 4 — без seller, он уже до модели)
     duplicate_groups, original_mapping = detect_visual_duplicates(
         classified, prepared_data, model_response
     )
 
-    # Шаг 3: Выбор эталонных фото
-    reference_photos = select_reference_photos(
-        model_response, prepared_data, classified
+    # Шаг 3: СНАЧАЛА подсчёт оригиналов
+    avito_count, original_count, insufficient = count_unique_originals(
+        classified, original_mapping
     )
 
     # Шаг 4: Минимальная цена
     min_price_rub = calculate_min_price(classified, original_mapping)
 
-    # Шаг 5: Подсчёт оригиналов
-    avito_count, original_count, insufficient = count_unique_originals(
-        classified, original_mapping
-    )
+    # Шаг 5: ПОТОМ выбор фото (только если достаточно оригиналов)
+    if not insufficient:
+        reference_photos = select_reference_photos(
+            model_response, prepared_data, classified
+        )
+    else:
+        reference_photos = []
+        logger.info(
+            f"Skipping reference_photos: insufficient_originals "
+            f"(count={original_count}, min={AGENT1_MIN_ORIGINAL_COUNT})"
+        )
 
     # Собираем уникальные ID оригиналов
     unique_original_ids = set()

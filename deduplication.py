@@ -1,17 +1,106 @@
 """
-Хеш-дедупликация изображений для Agent 1.
+Дедупликация изображений для Agent 1.
 
-Группирует объявления по SHA256 хешам фото, выбирает
-оригинал с минимальной ценой из каждой группы.
+Два уровня дедупликации ДО вызова модели:
+1. Хеш-дедупликация — по SHA256 хешам фото
+2. Seller-дедупликация — один продавец + один артикул = одна запчасть
 """
 
 import logging
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Dict, List
 
 from src.models.agent1 import DeduplicationMap, PreparedListing
 
 logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Seller-дедупликация (уровень 2, ДО модели)
+# =============================================================================
+
+
+@dataclass
+class SellerDeduplicationResult:
+    """Результат дедупликации по продавцу."""
+
+    originals: List[PreparedListing]  # Уникальные объявления
+    duplicates: Dict[str, str]  # duplicate_id -> original_id
+    duplicates_count: int  # Количество отфильтрованных
+
+
+def deduplicate_by_seller(
+    listings: List[PreparedListing],
+    smart_article: str,
+) -> SellerDeduplicationResult:
+    """@alg: agent-1/deduplicate-by-seller
+
+    Дедупликация по продавцу ДО вызова модели.
+
+    Логика:
+    - Группируем по seller_name
+    - Один продавец + один артикул = одна запчасть
+    - Оставляем объявление с минимальной ценой
+    - Остальные отбрасываем
+
+    Объявления без seller_name считаются уникальными.
+
+    Args:
+        listings: Список объявлений после хеш-дедупликации
+        smart_article: Артикул (для логирования)
+
+    Returns:
+        SellerDeduplicationResult с уникальными объявлениями
+    """
+    if not listings:
+        return SellerDeduplicationResult([], {}, 0)
+
+    # Группируем по продавцу
+    seller_groups: Dict[str, List[PreparedListing]] = defaultdict(list)
+
+    for listing in listings:
+        # Без seller_name — каждое уникально
+        key = listing.seller_name if listing.seller_name else f"__no_seller_{listing.avito_item_id}"
+        seller_groups[key].append(listing)
+
+    originals: List[PreparedListing] = []
+    duplicates: Dict[str, str] = {}
+
+    for seller, group in seller_groups.items():
+        if len(group) == 1:
+            originals.append(group[0])
+            continue
+
+        # Сортируем по цене (минимальная первая), при равенстве — по ID (стабильность)
+        sorted_group = sorted(group, key=lambda x: (x.price, x.avito_item_id))
+
+        # Первый — оригинал
+        original = sorted_group[0]
+        originals.append(original)
+
+        # Остальные — дубликаты
+        for dup in sorted_group[1:]:
+            duplicates[dup.avito_item_id] = original.avito_item_id
+
+    duplicates_count = len(duplicates)
+
+    logger.info(
+        f"Seller dedup {smart_article}: "
+        f"{len(listings)} -> {len(originals)} объявлений, "
+        f"{duplicates_count} дубликатов по продавцу"
+    )
+
+    return SellerDeduplicationResult(
+        originals=originals,
+        duplicates=duplicates,
+        duplicates_count=duplicates_count,
+    )
+
+
+# =============================================================================
+# Хеш-дедупликация (уровень 1, ДО модели)
+# =============================================================================
 
 
 def deduplicate_by_hash(listings: List[PreparedListing]) -> DeduplicationMap:
