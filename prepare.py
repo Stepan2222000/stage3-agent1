@@ -2,15 +2,20 @@
 Подготовка изображений для Agent 1.
 
 Равномерная выборка фото из объявлений, конвертация в base64,
-обработка объявлений без фото.
+сжатие изображений, обработка объявлений без фото.
 """
 
 import base64
+import io
 import logging
 from dataclasses import dataclass
 from typing import List, Tuple
 
+from PIL import Image as PILImage
+
 from src.config import (
+    AGENT1_IMAGE_MAX_SIZE,
+    AGENT1_IMAGE_QUALITY,
     AGENT1_MAX_IMAGES_PER_CALL,
     AGENT1_MAX_IMAGES_PER_LISTING,
     AGENT1_MAX_LISTINGS_PER_CALL,
@@ -198,9 +203,93 @@ def prepare_images(
     )
 
 
+def _compress_image(
+    image_data: bytes,
+    max_size: int = AGENT1_IMAGE_MAX_SIZE,
+    quality: int = AGENT1_IMAGE_QUALITY,
+) -> bytes:
+    """Сжатие изображения до заданного размера.
+
+    Алгоритм:
+    1. Открыть изображение через PIL
+    2. Если размер больше max_size — уменьшить с сохранением пропорций
+    3. Конвертировать в RGB (для JPEG)
+    4. Сохранить как JPEG с заданным качеством
+
+    Args:
+        image_data: Исходные bytes изображения
+        max_size: Максимальный размер большей стороны (пиксели)
+        quality: Качество JPEG (1-100)
+
+    Returns:
+        Сжатые bytes изображения в формате JPEG
+    """
+    try:
+        # Открываем изображение
+        img = PILImage.open(io.BytesIO(image_data))
+
+        # Получаем размеры
+        width, height = img.size
+        original_size = len(image_data)
+
+        # Проверяем нужно ли сжимать
+        if width <= max_size and height <= max_size:
+            # Размер OK, но всё равно конвертируем в JPEG для консистентности
+            pass
+        else:
+            # Вычисляем новые размеры с сохранением пропорций
+            if width > height:
+                new_width = max_size
+                new_height = int(height * (max_size / width))
+            else:
+                new_height = max_size
+                new_width = int(width * (max_size / height))
+
+            # Используем LANCZOS для качественного уменьшения
+            img = img.resize((new_width, new_height), PILImage.Resampling.LANCZOS)
+
+        # Конвертируем в RGB (JPEG не поддерживает альфа-канал)
+        if img.mode in ("RGBA", "P", "LA"):
+            # Создаём белый фон для прозрачных изображений
+            background = PILImage.new("RGB", img.size, (255, 255, 255))
+            if img.mode == "P":
+                img = img.convert("RGBA")
+            background.paste(img, mask=img.split()[-1] if img.mode == "RGBA" else None)
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        # Сохраняем в JPEG
+        output = io.BytesIO()
+        img.save(output, format="JPEG", quality=quality, optimize=True)
+        compressed_data = output.getvalue()
+
+        # Логируем статистику сжатия (только для значительных изменений)
+        new_size = len(compressed_data)
+        if original_size > 10000:  # Логируем только для изображений > 10KB
+            ratio = (1 - new_size / original_size) * 100
+            logger.debug(
+                f"Image compressed: {original_size} -> {new_size} bytes "
+                f"({ratio:.1f}% reduction), {img.size[0]}x{img.size[1]}px"
+            )
+
+        return compressed_data
+
+    except Exception as e:
+        logger.warning(f"Image compression failed: {e}, using original")
+        return image_data
+
+
 def _convert_image_to_base64(listing: Listing, image) -> ProcessedImage:
-    """Конвертация bytes в base64 для отправки в API."""
-    base64_data = base64.b64encode(image.image_data).decode("utf-8")
+    """Конвертация bytes в base64 для отправки в API.
+
+    Включает сжатие изображения до AGENT1_IMAGE_MAX_SIZE.
+    """
+    # Сжимаем изображение перед конвертацией
+    compressed_data = _compress_image(image.image_data)
+
+    # Конвертируем в base64
+    base64_data = base64.b64encode(compressed_data).decode("utf-8")
 
     return ProcessedImage(
         avito_item_id=listing.avito_item_id,

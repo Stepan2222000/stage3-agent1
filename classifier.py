@@ -1,20 +1,38 @@
 """
 Точка входа Agent 1 — классификация объявлений Avito.
 
-Принимает данные от оркестратора, координирует подготовку изображений
-и хеш-дедупликацию, передаёт данные в agent1-reasoning.
+Принимает данные от оркестратора, координирует:
+1. Подготовку изображений (2.1-2.2)
+2. Хеш-дедупликацию (2.3)
+3. Формирование промпта (2.4-2.8)
+4. Вызов модели Qwen (2.9)
+5. Парсинг ответа (2.10-2.11)
+6. Обработку результатов (2.12-2.16)
+7. Сохранение в БД (2.17-2.18)
 """
 
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from src.config import AGENT1_SEMAPHORE
-from src.models.agent1 import PreparedData
+from src.models.agent1 import Agent1Result, PreparedData
 from src.models.base import ArticleResult
+from src.stages.agent1.api_client import APIFatalError, call_qwen_model
 from src.stages.agent1.deduplication import deduplicate_by_hash
+from src.stages.agent1.parser import (
+    EmptyResponseExit,
+    ModelErrorExit,
+    parse_model_response,
+)
 from src.stages.agent1.prepare import NoPhotosExit, prepare_images
+from src.stages.agent1.processor import process_classification
+from src.stages.agent1.storage import (
+    DBErrorExit,
+    create_reject_result,
+    save_results,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,34 +58,38 @@ class ClassificationResult:
 
     smart_article: str
     success: bool
-    prepared_data: Optional[PreparedData] = None  # Для успешной обработки
-    reject_reason: Optional[str] = None  # Для REJECT (например, "no_photos")
+    prepared_data: Optional[PreparedData] = None  # Подготовленные данные (tasks 2.1-2.8)
+    agent1_result: Optional[Agent1Result] = None  # Полный результат (tasks 2.9-2.18)
+    reject_reason: Optional[str] = None  # Для REJECT
     error: Optional[str] = None  # Для ошибок
+    is_fatal: bool = False  # True если нужно остановить программу
 
 
 async def classify_article(
     smart_article: str,
     article_result: ArticleResult,
+    call_model: bool = True,
 ) -> ClassificationResult:
     """@alg: agent-1/start
 
     Точка входа Agent 1 для классификации артикула.
 
-    Принимает данные от оркестратора (Dict[smart_article] -> ArticleResult),
-    координирует:
-    1. Подготовку изображений (prepare-images)
-    2. Хеш-дедупликацию (deduplicate-by-hash)
-    3. Передачу данных в agent1-reasoning (вне scope 2.1-2.3)
-
-    Семафор применяется в call-qwen-model (task 2.9), не здесь.
-    Здесь только подготовка данных.
+    Полный pipeline:
+    1. Подготовка изображений (2.1-2.2)
+    2. Хеш-дедупликация (2.3)
+    3. Формирование промпта (2.4-2.8)
+    4. Вызов модели Qwen (2.9)
+    5. Парсинг ответа (2.10-2.11)
+    6. Обработка результатов (2.12-2.16)
+    7. Сохранение в БД (2.17-2.18)
 
     Args:
         smart_article: Артикул для обработки
         article_result: Результат от Avito Parser с объявлениями
+        call_model: True = вызвать модель, False = только подготовка (для тестов)
 
     Returns:
-        ClassificationResult с prepared_data или reject_reason
+        ClassificationResult с agent1_result или reject_reason
     """
     logger.info(
         f"Agent 1 start: {smart_article}, "
@@ -75,9 +97,14 @@ async def classify_article(
         f"(cache={article_result.from_cache}, new={article_result.newly_parsed})"
     )
 
+    raw_response: Optional[Dict[str, Any]] = None
+
     try:
-        # Шаг 1: Подготовка изображений
-        # @alg: agent-1/prepare-images (в prepare.py)
+        # ═══════════════════════════════════════════════════════════════════
+        # Фаза 1: Подготовка данных (tasks 2.1-2.8)
+        # ═══════════════════════════════════════════════════════════════════
+
+        # Шаг 1: Подготовка изображений (2.1-2.2)
         try:
             prepare_result = prepare_images(
                 listings=article_result.listings,
@@ -85,7 +112,6 @@ async def classify_article(
             )
         except NoPhotosExit as e:
             # EXIT: Все объявления без фото
-            # @alg: agent-1/exit-no-photos
             logger.warning(f"Agent 1 REJECT {smart_article}: {e}")
             return ClassificationResult(
                 smart_article=smart_article,
@@ -93,11 +119,10 @@ async def classify_article(
                 reject_reason="no_photos",
             )
 
-        # Шаг 2: Хеш-дедупликация
-        # @alg: agent-1/deduplicate-by-hash (в deduplication.py)
+        # Шаг 2: Хеш-дедупликация (2.3)
         dedup_result = deduplicate_by_hash(prepare_result.listings_with_photos)
 
-        # Формируем PreparedData для agent1-reasoning
+        # Формируем PreparedData
         prepared_data = PreparedData(
             smart_article=smart_article,
             listings_for_model=dedup_result.originals,
@@ -108,16 +133,114 @@ async def classify_article(
 
         logger.info(
             f"Agent 1 prepared {smart_article}: "
-            f"{len(dedup_result.originals)} объявлений для модели "
-            f"(до дедупликации: {dedup_result.total_before}), "
-            f"{prepared_data.total_images} фото, "
-            f"{len(prepare_result.listings_no_photos)} без фото"
+            f"{len(dedup_result.originals)} объявлений для модели, "
+            f"{prepared_data.total_images} фото"
+        )
+
+        # Если call_model=False, возвращаем только prepared_data (для тестов)
+        if not call_model:
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=True,
+                prepared_data=prepared_data,
+            )
+
+        # ═══════════════════════════════════════════════════════════════════
+        # Фаза 2: Вызов модели и обработка (tasks 2.9-2.18)
+        # ═══════════════════════════════════════════════════════════════════
+
+        # Шаг 3: Вызов API (2.9)
+        try:
+            api_result = await call_qwen_model(prepared_data)
+        except APIFatalError as e:
+            # FATAL: API недоступен — остановить программу
+            logger.critical(f"Agent 1 FATAL {smart_article}: {e}")
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                error=str(e),
+                is_fatal=True,
+            )
+
+        if not api_result.success:
+            # API вернул ошибку (не retryable)
+            logger.error(f"Agent 1 API error {smart_article}: {api_result.error}")
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                agent1_result=create_reject_result(
+                    smart_article, "api_error", api_result.raw_response
+                ),
+                reject_reason="api_error",
+            )
+
+        raw_response = api_result.raw_response
+
+        # Шаг 4: Парсинг ответа (2.10-2.11)
+        try:
+            parse_result = parse_model_response(
+                json_content=api_result.content or "",
+                prepared_data=prepared_data,
+                raw_api_response=raw_response,
+            )
+        except EmptyResponseExit as e:
+            # REJECT: пустой ответ модели
+            logger.warning(f"Agent 1 REJECT {smart_article}: empty response")
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                agent1_result=create_reject_result(
+                    smart_article, "empty_model_response", raw_response
+                ),
+                reject_reason="empty_model_response",
+            )
+        except ModelErrorExit as e:
+            # REJECT: невалидный JSON
+            logger.warning(f"Agent 1 REJECT {smart_article}: invalid response")
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                agent1_result=create_reject_result(
+                    smart_article, "invalid_model_response", raw_response
+                ),
+                reject_reason="invalid_model_response",
+            )
+
+        # Шаг 5: Обработка результатов (2.12-2.16)
+        processing_result = process_classification(parse_result, prepared_data)
+
+        # Шаг 6: Сохранение в БД (2.17)
+        try:
+            agent1_result = await save_results(
+                smart_article=smart_article,
+                processing_result=processing_result,
+                raw_response=raw_response,
+            )
+        except DBErrorExit as e:
+            # REJECT: ошибка БД
+            logger.error(f"Agent 1 REJECT {smart_article}: DB error")
+            return ClassificationResult(
+                smart_article=smart_article,
+                success=False,
+                agent1_result=create_reject_result(
+                    smart_article, "db_error", raw_response
+                ),
+                reject_reason="db_error",
+            )
+
+        # Шаг 7: Успешное завершение (2.18)
+        logger.info(
+            f"Agent 1 SUCCESS {smart_article}: "
+            f"originals={agent1_result.original_count}, "
+            f"avito={agent1_result.avito_count}, "
+            f"min_price={agent1_result.min_price_rub} RUB"
         )
 
         return ClassificationResult(
             smart_article=smart_article,
             success=True,
             prepared_data=prepared_data,
+            agent1_result=agent1_result,
         )
 
     except Exception as e:
@@ -131,16 +254,20 @@ async def classify_article(
 
 async def classify_batch(
     articles_data: Dict[str, ArticleResult],
+    call_model: bool = True,
 ) -> Dict[str, ClassificationResult]:
     """
     Пакетная классификация нескольких артикулов.
 
     Обрабатывает артикулы параллельно с ограничением через семафор.
-    Семафор применяется в call-qwen-model (2.9), здесь без ограничения
-    так как это только подготовка данных (CPU-bound, быстрая).
+    Семафор применяется в call-qwen-model (2.9) для ограничения
+    параллельных вызовов API.
+
+    При is_fatal=True в любом результате — остановка всего пакета.
 
     Args:
         articles_data: Dict[smart_article] -> ArticleResult
+        call_model: True = вызвать модель, False = только подготовка
 
     Returns:
         Dict[smart_article] -> ClassificationResult
@@ -150,9 +277,9 @@ async def classify_batch(
 
     logger.info(f"Agent 1 batch: {len(articles_data)} артикулов")
 
-    # Запускаем все артикулы параллельно (подготовка быстрая)
+    # Запускаем все артикулы параллельно
     tasks = [
-        classify_article(smart_article, article_result)
+        classify_article(smart_article, article_result, call_model=call_model)
         for smart_article, article_result in articles_data.items()
     ]
 
@@ -160,8 +287,10 @@ async def classify_batch(
 
     # Формируем результат
     output: Dict[str, ClassificationResult] = {}
+    fatal_error: Optional[str] = None
+
     for (smart_article, _), result in zip(articles_data.items(), results):
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             output[smart_article] = ClassificationResult(
                 smart_article=smart_article,
                 success=False,
@@ -169,6 +298,9 @@ async def classify_batch(
             )
         else:
             output[smart_article] = result
+            # Проверяем на FATAL
+            if result.is_fatal:
+                fatal_error = result.error
 
     # Статистика
     success_count = sum(1 for r in output.values() if r.success)
@@ -179,5 +311,9 @@ async def classify_batch(
         f"Agent 1 batch done: {success_count} success, "
         f"{reject_count} rejected, {error_count} errors"
     )
+
+    # Если был FATAL — логируем критическую ошибку
+    if fatal_error:
+        logger.critical(f"Agent 1 batch FATAL: {fatal_error}")
 
     return output
