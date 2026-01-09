@@ -96,9 +96,30 @@ def parse_model_response(
 
     # Шаг 1: Парсинг JSON
     try:
-        raw_json = json.loads(json_content)
+        # Логируем первые 500 символов для отладки
+        logger.debug(f"Raw response preview: {json_content[:500] if json_content else 'EMPTY'}")
+
+        # Пытаемся извлечь JSON из markdown блока если есть
+        content_to_parse = json_content.strip()
+        if content_to_parse.startswith("```"):
+            # Извлекаем содержимое между ``` и ```
+            lines = content_to_parse.split("\n")
+            json_lines = []
+            in_block = False
+            for line in lines:
+                if line.startswith("```") and not in_block:
+                    in_block = True
+                    continue
+                elif line.startswith("```") and in_block:
+                    break
+                elif in_block:
+                    json_lines.append(line)
+            content_to_parse = "\n".join(json_lines)
+
+        raw_json = json.loads(content_to_parse)
     except json.JSONDecodeError as e:
         logger.error(f"JSON decode error: {smart_article}, {e}")
+        logger.error(f"Raw content (first 1000 chars): {json_content[:1000] if json_content else 'EMPTY'}")
         raise ModelErrorExit(
             smart_article=smart_article,
             error=f"JSONDecodeError: {e}",

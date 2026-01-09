@@ -46,6 +46,7 @@ class DBErrorExit(Exception):
 async def _save_with_retry(
     smart_article: str,
     processing_result: ProcessingResult,
+    min_price_usd: Optional[Decimal],
     raw_response: Optional[Dict[str, Any]],
 ) -> None:
     """Сохранение в БД с retry.
@@ -53,6 +54,7 @@ async def _save_with_retry(
     Args:
         smart_article: Артикул
         processing_result: Результаты обработки
+        min_price_usd: Цена в USD (уже конвертированная)
         raw_response: Сырой ответ API (если AGENT1_SAVE_RAW_RESPONSE=True)
 
     Raises:
@@ -99,11 +101,6 @@ async def _save_with_retry(
                 raw_response_json = None
                 if AGENT1_SAVE_RAW_RESPONSE and raw_response:
                     raw_response_json = json.dumps(raw_response, ensure_ascii=False)
-
-                # Конвертируем цену в USD
-                min_price_usd = None
-                if processing_result.min_price_rub:
-                    min_price_usd = await convert_price_rub_to_usd(processing_result.min_price_rub)
 
                 # Upsert в таблицу agent1_results
                 await conn.execute(
@@ -212,40 +209,10 @@ async def save_results(
     if processing_result.min_price_rub:
         min_price_usd = await convert_price_rub_to_usd(processing_result.min_price_rub)
 
-    # Сохраняем в БД
-    await _save_with_retry(smart_article, processing_result, raw_response)
+    # Сохраняем в БД (передаём уже конвертированную цену)
+    await _save_with_retry(smart_article, processing_result, min_price_usd, raw_response)
 
     # Формируем Agent1Result
-    return Agent1Result(
-        smart_article=smart_article,
-        success=True,
-        avito_count=processing_result.avito_count,
-        original_count=processing_result.original_count,
-        duplicate_groups_count=processing_result.duplicate_groups_count,
-        min_price_rub=processing_result.min_price_rub,
-        min_price_usd=min_price_usd,
-        reference_photos=processing_result.reference_photos,
-        details=processing_result.classified_listings,
-        duplicate_groups=processing_result.duplicate_groups,
-        raw_response=raw_response,
-    )
-
-
-def create_success_result(
-    smart_article: str,
-    processing_result: ProcessingResult,
-    min_price_usd: Optional[Decimal],
-    raw_response: Optional[Dict[str, Any]] = None,
-) -> Agent1Result:
-    """@alg: agent-1/exit-success
-
-    Формирование успешного Agent1Result.
-
-    Вызывается после успешного сохранения в БД.
-
-    Returns:
-        Agent1Result с success=True
-    """
     return Agent1Result(
         smart_article=smart_article,
         success=True,

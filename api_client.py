@@ -10,7 +10,8 @@ import random
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from openai import AsyncOpenAI, APIError, APITimeoutError, RateLimitError
+import httpx
+from openai import AsyncOpenAI, APIConnectionError, APIError, APITimeoutError, RateLimitError
 
 from src.config import (
     AGENT1_MAX_TOKENS,
@@ -71,9 +72,11 @@ async def _get_api_semaphore() -> asyncio.Semaphore:
 def _should_retry(error: Exception) -> bool:
     """Определяет нужно ли делать retry для данной ошибки.
 
-    Retry для: 429 (rate limit), 500, 503, 504 (server errors)
+    Retry для: connection errors, timeouts, 429 (rate limit), 500, 503, 504 (server errors)
     НЕ retry для: 400 (bad request), 403 (forbidden)
     """
+    if isinstance(error, APIConnectionError):
+        return True  # Ошибки соединения — всегда retry
     if isinstance(error, RateLimitError):
         return True
     if isinstance(error, APITimeoutError):
@@ -131,11 +134,20 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
         prompt_messages = build_prompt(prepared_data)
         messages = prompt_messages.to_messages_list()
 
-        # Создаём клиент
+        # Создаём клиент с правильными таймаутами
+        # AGENT1_TIMEOUT используется для read (ожидание ответа модели)
+        # write увеличен для отправки больших payload с изображениями
+        timeout = httpx.Timeout(
+            connect=30.0,                    # 30 сек на подключение
+            read=float(AGENT1_TIMEOUT),      # 300 сек на ожидание ответа
+            write=120.0,                     # 2 мин на отправку данных
+            pool=60.0                        # пул соединений
+        )
         client = AsyncOpenAI(
             api_key=SILICONFLOW_API_KEY,
             base_url=SILICONFLOW_BASE_URL,
-            timeout=AGENT1_TIMEOUT,
+            timeout=timeout,
+            max_retries=0,  # Отключаем внутренние retry SDK, используем наши
         )
 
         last_error: Optional[Exception] = None
