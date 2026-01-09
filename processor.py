@@ -5,7 +5,6 @@
 вычисляет минимальную цену, подсчитывает оригиналы.
 """
 
-import base64
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -148,6 +147,21 @@ def classify_listings(
                 reason="Нет фото — невозможно проверить подлинность",
                 price=original_listing.price if original_listing else 0,
                 seller_name=original_listing.seller_name if original_listing else "",
+            )
+
+    # Добавляем объявления отфильтрованные по ключевым словам как подделки
+    for listing in prepared_data.keyword_rejected_listings:
+        item_id = listing.avito_item_id
+        if item_id not in classified:
+            # Получаем причину из keyword_rejected
+            reason = prepared_data.keyword_rejected.get(item_id, "Keyword filter")
+            classified[item_id] = ClassifiedListing(
+                avito_item_id=item_id,
+                is_original=False,
+                is_new=False,
+                reason=reason,
+                price=listing.price,
+                seller_name=listing.seller_name,
             )
 
     logger.info(f"Classify: {len(classified)} объявлений классифицировано")
@@ -293,6 +307,10 @@ def select_reference_photos(
     Эталонные фото используются для сравнения с eBay.
     Берутся только из оригиналов (is_original=true).
 
+    ВАЖНО: Reference photos сохраняются в ОРИГИНАЛЬНОМ (несжатом) виде.
+    Сжатие применяется ТОЛЬКО для отправки в модель (agent1-reasoning).
+    Это необходимо для качественного сравнения с eBay в Agent 2.
+
     Валидация:
     - avito_item_id должен существовать в входных данных
     - image_order должен быть валидным
@@ -304,25 +322,18 @@ def select_reference_photos(
 
     Args:
         model_response: Ответ модели с reference_photos
-        prepared_data: Исходные данные с фото
+        prepared_data: Исходные данные с фото (включая original_images)
         classified: Классифицированные объявления
 
     Returns:
-        Список бинарных данных эталонных фото
+        Список бинарных данных эталонных фото (НЕСЖАТЫХ)
     """
     reference_photos: List[bytes] = []
     warnings: List[str] = []
 
-    # Индекс фото по (avito_item_id, image_order)
-    photo_index: Dict[Tuple[str, int], bytes] = {}
-    for listing in prepared_data.listings_for_model:
-        for img in listing.images:
-            # Декодируем base64 в bytes
-            try:
-                photo_bytes = base64.b64decode(img.base64_data)
-                photo_index[(listing.avito_item_id, img.image_order)] = photo_bytes
-            except Exception as e:
-                logger.warning(f"Failed to decode image: {listing.avito_item_id}/{img.image_order}: {e}")
+    # Используем оригинальные (несжатые) изображения из prepared_data
+    # Это гарантирует качественные reference photos для сравнения с eBay
+    photo_index: Dict[Tuple[str, int], bytes] = prepared_data.original_images or {}
 
     # Обрабатываем reference_photos из ответа модели
     for ref in model_response.reference_photos:

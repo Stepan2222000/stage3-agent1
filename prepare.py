@@ -9,7 +9,7 @@ import base64
 import io
 import logging
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 from PIL import Image as PILImage
 
@@ -34,6 +34,10 @@ class PrepareResult:
     listings_no_photos: List[str]  # avito_item_id без фото (помечены как подделки)
     total_images: int  # Общее количество фото для модели
     is_all_no_photos: bool  # True если ВСЕ объявления без фото (EXIT)
+
+    # Оригинальные (несжатые) изображения для reference photos
+    # Ключ: (avito_item_id, image_order) -> bytes (оригинальные данные)
+    original_images: Dict[Tuple[str, int], bytes] = None  # type: ignore
 
 
 class NoPhotosExit(Exception):
@@ -132,6 +136,10 @@ def prepare_images(
     total_images = 0
     images_budget = max_images_per_call
 
+    # Маппинг для оригинальных (несжатых) изображений
+    # Нужен для reference photos — они должны быть несжатыми
+    original_images: Dict[Tuple[str, int], bytes] = {}
+
     # Первый проход: по 1 первому фото от каждого объявления
     first_pass_images: List[Tuple[Listing, ProcessedImage]] = []
 
@@ -142,6 +150,8 @@ def prepare_images(
         first_image = listing.images[0]
         processed = _convert_image_to_base64(listing, first_image)
         first_pass_images.append((listing, processed))
+        # Сохраняем оригинал для reference photos
+        original_images[(listing.avito_item_id, first_image.image_order)] = first_image.image_data
         images_budget -= 1
 
     # Второй проход: добавить остальные фото если есть место
@@ -166,6 +176,8 @@ def prepare_images(
 
             processed = _convert_image_to_base64(listing, image)
             current_images.append(processed)
+            # Сохраняем оригинал для reference photos
+            original_images[(listing.avito_item_id, image.image_order)] = image.image_data
             images_budget -= 1
             remaining_for_listing -= 1
 
@@ -200,6 +212,7 @@ def prepare_images(
         listings_no_photos=listings_no_photos,
         total_images=total_images,
         is_all_no_photos=False,
+        original_images=original_images,
     )
 
 

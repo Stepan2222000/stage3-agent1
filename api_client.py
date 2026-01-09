@@ -1,7 +1,8 @@
 """
-API клиент для SiliconFlow (Qwen2.5-VL).
+API клиент для VLM модели (классификация запчастей).
 
 Реализует вызов модели с retry, exponential backoff и семафором.
+Провайдер и модель настраиваются в config.py.
 """
 
 import asyncio
@@ -22,8 +23,8 @@ from src.config import (
     AGENT1_TEMPERATURE,
     AGENT1_TIMEOUT,
     AGENT1_TOP_P,
-    SILICONFLOW_API_KEY,
-    SILICONFLOW_BASE_URL,
+    VLM_API_KEY,
+    VLM_BASE_URL,
 )
 from src.models.agent1 import PreparedData
 from src.stages.agent1.prompt import build_prompt
@@ -103,9 +104,9 @@ def _calculate_delay(attempt: int, base_delay: float) -> float:
 async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
     """@alg: agent-1/call-qwen-model
 
-    Вызов SiliconFlow API с промптом для классификации.
+    Вызов VLM API с промптом для классификации.
 
-    Использует OpenAI SDK (совместимый интерфейс).
+    Использует OpenAI-совместимый SDK. Провайдер настраивается в config.py.
     Реализует retry с exponential backoff для ошибок 429/500/503/504.
     Семафор ограничивает параллельные вызовы.
 
@@ -144,8 +145,8 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
             pool=60.0                        # пул соединений
         )
         client = AsyncOpenAI(
-            api_key=SILICONFLOW_API_KEY,
-            base_url=SILICONFLOW_BASE_URL,
+            api_key=VLM_API_KEY,
+            base_url=VLM_BASE_URL,
             timeout=timeout,
             max_retries=0,  # Отключаем внутренние retry SDK, используем наши
         )
@@ -165,6 +166,8 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
                     temperature=AGENT1_TEMPERATURE,
                     max_tokens=AGENT1_MAX_TOKENS,
                     top_p=AGENT1_TOP_P,
+                    # OpenRouter: указываем провайдера Nebius Token Factory
+                    extra_body={"provider": {"order": ["Nebius"]}},
                 )
 
                 # Успешный ответ
@@ -228,7 +231,7 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
             f"all {AGENT1_RETRY_COUNT + 1} attempts failed"
         )
         raise APIFatalError(
-            f"SiliconFlow API недоступен после {AGENT1_RETRY_COUNT + 1} попыток. "
+            f"VLM API недоступен после {AGENT1_RETRY_COUNT + 1} попыток. "
             f"Последняя ошибка: {last_error}",
             last_error=last_error,
         )

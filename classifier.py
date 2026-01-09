@@ -26,6 +26,7 @@ from src.stages.agent1.parser import (
     ModelErrorExit,
     parse_model_response,
 )
+from src.stages.agent1.keyword_filter import filter_by_keywords
 from src.stages.agent1.prepare import NoPhotosExit, prepare_images
 from src.stages.agent1.processor import process_classification
 from src.stages.agent1.storage import (
@@ -119,8 +120,19 @@ async def classify_article(
                 reject_reason="no_photos",
             )
 
+        # Шаг 1.5: Keyword-фильтрация (до hash-dedup)
+        # Объявления с признаками подделки/б/у НЕ отправляются в модель
+        keyword_filter_result = filter_by_keywords(
+            listings=prepare_result.listings_with_photos,
+            smart_article=smart_article,
+        )
+
+        # Если ВСЕ объявления отфильтрованы по keywords — продолжаем с пустым списком
+        # Это валидный результат: артикул содержит только подделки/б/у
+        listings_for_dedup = keyword_filter_result.passed
+
         # Шаг 2: Хеш-дедупликация (2.3)
-        dedup_result = deduplicate_by_hash(prepare_result.listings_with_photos)
+        dedup_result = deduplicate_by_hash(listings_for_dedup)
 
         # Формируем PreparedData
         prepared_data = PreparedData(
@@ -129,12 +141,17 @@ async def classify_article(
             dedup_map=dedup_result,
             listings_no_photos=prepare_result.listings_no_photos,
             total_images=prepare_result.total_images,
+            original_images=prepare_result.original_images,  # Несжатые фото для reference
+            keyword_rejected=keyword_filter_result.reasons,  # ID -> причина (например "Keyword: б/у")
+            keyword_rejected_listings=keyword_filter_result.rejected,  # Полные данные для price/seller
         )
 
+        keyword_rejected_count = len(keyword_filter_result.rejected)
         logger.info(
             f"Agent 1 prepared {smart_article}: "
             f"{len(dedup_result.originals)} объявлений для модели, "
             f"{prepared_data.total_images} фото"
+            + (f", {keyword_rejected_count} отфильтровано по keywords" if keyword_rejected_count else "")
         )
 
         # Если call_model=False, возвращаем только prepared_data (для тестов)
