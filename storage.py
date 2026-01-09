@@ -13,9 +13,7 @@
 import asyncio
 import json
 import logging
-from datetime import datetime
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 import asyncpg
@@ -286,28 +284,6 @@ def create_reject_result(
 # ============================================================================
 
 
-def save_to_fallback_file(data: Dict[str, Any]) -> None:
-    """Файловый fallback при недоступности БД.
-
-    Сохраняет данные в .cache/errors/db_errors.jsonl для последующего восстановления.
-
-    Args:
-        data: Словарь с данными для сохранения
-    """
-    fallback_dir = Path(".cache/errors")
-    fallback_dir.mkdir(parents=True, exist_ok=True)
-
-    fallback_file = fallback_dir / "db_errors.jsonl"
-
-    # Добавляем timestamp
-    data["timestamp"] = datetime.utcnow().isoformat() + "Z"
-
-    with open(fallback_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(data, ensure_ascii=False) + "\n")
-
-    logger.warning(f"Fallback save: {data.get('smart_article')} -> {fallback_file}")
-
-
 async def save_reject(
     smart_article: str,
     status: str,
@@ -422,17 +398,18 @@ async def save_reject(
                 delay = AGENT1_DB_RETRY_BASE_DELAY * (2 ** attempt)
                 await asyncio.sleep(delay)
 
-    # Все retry исчерпаны — файловый fallback
-    logger.error(f"DB FATAL (reject): {smart_article}, saving to fallback file")
-    save_to_fallback_file({
-        "smart_article": smart_article,
-        "status": status,
-        "error_category": error_category,
-        "reject_reason": reject_reason,
-        "error_message": error_message,
-        "avito_count": avito_count,
-        "filtered_stats": filtered_stats,
-        "error_type": error_type,
-        "retry_count": retry_count,
-        "db_error": str(last_error),
-    })
+    # Все retry исчерпаны — FATAL
+    logger.critical(
+        f"DB FATAL (reject): {smart_article}, all {AGENT1_DB_RETRY_COUNT} attempts failed. "
+        f"Last error: {last_error}"
+    )
+    raise DBErrorExit(
+        smart_article=smart_article,
+        error=str(last_error),
+        data_snapshot={
+            "status": status,
+            "error_category": error_category,
+            "reject_reason": reject_reason,
+            "avito_count": avito_count,
+        },
+    )

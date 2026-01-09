@@ -171,6 +171,29 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
                     extra_body={"provider": {"order": ["Nebius"]}},
                 )
 
+                # Проверка на пустой choices (content filter провайдера)
+                if not response.choices:
+                    logger.warning(
+                        f"API returned empty choices: {prepared_data.smart_article} "
+                        "(possible content filter)"
+                    )
+                    return APICallResult(
+                        success=False,
+                        error="Empty choices from API (content filter)",
+                        raw_response={
+                            "id": response.id if hasattr(response, 'id') else None,
+                            "model": response.model if hasattr(response, 'model') else None,
+                            "usage": {
+                                "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
+                                "completion_tokens": 0,
+                                "total_tokens": response.usage.prompt_tokens if response.usage else 0,
+                            },
+                            "content": None,
+                            "error": "empty_choices",
+                        },
+                        retry_count=retry_count,
+                    )
+
                 # Успешный ответ
                 content = response.choices[0].message.content
 

@@ -34,7 +34,6 @@ from src.stages.agent1.storage import (
     create_reject_result,
     save_reject,
     save_results,
-    save_to_fallback_file,
 )
 
 logger = logging.getLogger(__name__)
@@ -223,14 +222,31 @@ async def classify_article(
             )
 
         if not api_result.success:
-            # API вернул ошибку (не retryable)
-            logger.error(f"Agent 1 API error {smart_article}: {api_result.error}")
+            # Определяем тип ошибки на основе raw_response
+            raw_error = None
+            if api_result.raw_response:
+                raw_error = api_result.raw_response.get("error")
+
+            # Категоризация ошибки
+            if raw_error == "empty_content":
+                reject_reason = "empty_content"
+                log_msg = f"Agent 1 empty content {smart_article}: {api_result.error}"
+                logger.warning(log_msg)
+            elif raw_error == "empty_choices":
+                reject_reason = "content_filtered"
+                log_msg = f"Agent 1 content filtered {smart_article}: {api_result.error}"
+                logger.warning(log_msg)
+            else:
+                reject_reason = "api_error"
+                log_msg = f"Agent 1 API error {smart_article}: {api_result.error}"
+                logger.error(log_msg)
+
             # Сохраняем error в БД
             await save_reject(
                 smart_article=smart_article,
                 status="error",
                 error_category="external_service",
-                reject_reason="api_error",
+                reject_reason=reject_reason,
                 error_message=str(api_result.error),
                 avito_count=len(prepared_data.listings_for_model),
                 error_type=api_result.error_type,
@@ -241,9 +257,9 @@ async def classify_article(
                 smart_article=smart_article,
                 success=False,
                 agent1_result=create_reject_result(
-                    smart_article, "api_error", api_result.raw_response
+                    smart_article, reject_reason, api_result.raw_response
                 ),
-                reject_reason="api_error",
+                reject_reason=reject_reason,
             )
 
         raw_response = api_result.raw_response
@@ -316,8 +332,15 @@ async def classify_article(
                     processing_result=processing_result,
                     raw_response=raw_response,
                 )
-            except DBErrorExit:
-                agent1_result = None
+            except DBErrorExit as e:
+                # FATAL: ошибка БД — остановить программу
+                logger.critical(f"Agent 1 FATAL {smart_article}: DB error (insufficient_originals) - {e}")
+                return ClassificationResult(
+                    smart_article=smart_article,
+                    success=False,
+                    error=str(e),
+                    is_fatal=True,
+                )
 
             return ClassificationResult(
                 smart_article=smart_article,
@@ -335,24 +358,13 @@ async def classify_article(
                 raw_response=raw_response,
             )
         except DBErrorExit as e:
-            # REJECT: ошибка БД — сохраняем в файловый fallback
-            logger.error(f"Agent 1 REJECT {smart_article}: DB error")
-            save_to_fallback_file({
-                "smart_article": smart_article,
-                "status": "error",
-                "error_category": "infrastructure",
-                "reject_reason": "db_error",
-                "error_message": str(e),
-                "avito_count": processing_result.avito_count,
-                "original_count": processing_result.original_count,
-            })
+            # FATAL: ошибка БД — остановить программу
+            logger.critical(f"Agent 1 FATAL {smart_article}: DB error - {e}")
             return ClassificationResult(
                 smart_article=smart_article,
                 success=False,
-                agent1_result=create_reject_result(
-                    smart_article, "db_error", raw_response
-                ),
-                reject_reason="db_error",
+                error=str(e),
+                is_fatal=True,
             )
 
         # Шаг 7: Успешное завершение (2.18)
@@ -377,6 +389,15 @@ async def classify_article(
             agent1_result=agent1_result,
         )
 
+    except DBErrorExit as e:
+        # FATAL: ошибка БД — остановить batch
+        logger.critical(f"Agent 1 FATAL {smart_article}: DB unavailable - {e}")
+        return ClassificationResult(
+            smart_article=smart_article,
+            success=False,
+            error=str(e),
+            is_fatal=True,
+        )
     except Exception as e:
         logger.error(f"Agent 1 error {smart_article}: {e}", exc_info=True)
         return ClassificationResult(

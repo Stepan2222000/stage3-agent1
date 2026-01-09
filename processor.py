@@ -174,7 +174,7 @@ def detect_visual_duplicates(
     classified: Dict[str, ClassifiedListing],
     prepared_data: PreparedData,
     model_response: ModelResponse,
-) -> Tuple[List[DuplicateGroup], Dict[str, str]]:
+) -> Tuple[List[DuplicateGroup], Dict[str, str], List[str]]:
     """@alg: agent-1/detect-visual-duplicates
 
     Объединение уровней дедупликации в единый граф.
@@ -202,7 +202,7 @@ def detect_visual_duplicates(
         model_response: Ответ модели с duplicate_of
 
     Returns:
-        Tuple[группы дубликатов, mapping duplicate_id -> original_id]
+        Tuple[группы дубликатов, mapping duplicate_id -> original_id, warnings]
     """
     uf = UnionFind()
     warnings: List[str] = []
@@ -279,7 +279,7 @@ def detect_visual_duplicates(
     if warnings:
         logger.warning(f"Dedup warnings: {len(warnings)}")
 
-    return duplicate_groups, original_mapping
+    return duplicate_groups, original_mapping, warnings
 
 
 def select_reference_photos(
@@ -478,9 +478,12 @@ def process_classification(
     classified = classify_listings(model_response, prepared_data)
 
     # Шаг 2: Объединение дубликатов (уровни 1, 2, 4 — без seller, он уже до модели)
-    duplicate_groups, original_mapping = detect_visual_duplicates(
+    duplicate_groups, original_mapping, dedup_warnings = detect_visual_duplicates(
         classified, prepared_data, model_response
     )
+
+    # Объединяем warnings из parser и dedup
+    warnings.extend(dedup_warnings)
 
     # Шаг 3: СНАЧАЛА подсчёт оригиналов
     avito_count, original_count, insufficient = count_unique_originals(

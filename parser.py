@@ -173,6 +173,40 @@ def parse_model_response(
             f"Hallucinated IDs: {smart_article}, {len(hallucinated_ids)} IDs: {hallucinated_ids}"
         )
 
+    # Шаг 5.5: Фильтрация галлюцинированных ID
+    if hallucinated_ids:
+        # Фильтруем listings — оставляем только существующие ID
+        original_listings_count = len(model_response.listings)
+        model_response.listings = [
+            listing for listing in model_response.listings
+            if listing.avito_item_id in valid_ids
+        ]
+        filtered_listings_count = original_listings_count - len(model_response.listings)
+
+        # Фильтруем reference_photos аналогично
+        original_refs_count = len(model_response.reference_photos)
+        model_response.reference_photos = [
+            ref for ref in model_response.reference_photos
+            if ref.avito_item_id in valid_ids
+        ]
+        filtered_refs_count = original_refs_count - len(model_response.reference_photos)
+
+        # Логируем результат фильтрации
+        if filtered_listings_count > 0 or filtered_refs_count > 0:
+            logger.info(
+                f"Filtered hallucinations: {smart_article}, "
+                f"listings: {filtered_listings_count}/{original_listings_count}, "
+                f"reference_photos: {filtered_refs_count}/{original_refs_count}"
+            )
+
+        # Проверка: если ВСЕ ответы были галлюцинациями
+        if not model_response.listings:
+            logger.warning(f"All responses were hallucinations: {smart_article}")
+            raise EmptyResponseExit(smart_article=smart_article)
+
+        # Пересчитываем response_ids после фильтрации
+        response_ids = {listing.avito_item_id for listing in model_response.listings}
+
     # Шаг 6: Проверяем на частичный ответ
     unprocessed_ids = list(valid_ids - response_ids)
     if unprocessed_ids:
