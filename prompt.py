@@ -158,13 +158,29 @@ def build_user_prompt(prepared_data: PreparedData) -> List[Dict[str, Any]]:
 
     for idx, listing in enumerate(prepared_data.listings_for_model, 1):
         desc = listing.description[:500] + '...' if len(listing.description) > 500 else listing.description
+
+        # Формируем характеристики
+        chars_text = ""
+        if listing.characteristics:
+            chars = listing.characteristics
+            # Если строка — парсим JSON
+            if isinstance(chars, str):
+                import json
+                try:
+                    chars = json.loads(chars)
+                except json.JSONDecodeError:
+                    chars = {}
+            if isinstance(chars, dict) and chars:
+                chars_lines = [f"  - {k}: {v}" for k, v in chars.items()]
+                chars_text = "\n- Характеристики:\n" + "\n".join(chars_lines)
+
         text = f"""
 ### Объявление {idx}
 - avito_item_id: {listing.avito_item_id}
 - Название: {listing.title}
 - Описание: {desc}
 - Цена: {listing.price} руб
-- Продавец: {listing.seller_name}
+- Продавец: {listing.seller_name}{chars_text}
 """
         content.append({"type": "text", "text": text})
 
@@ -173,7 +189,7 @@ def build_user_prompt(prepared_data: PreparedData) -> List[Dict[str, Any]]:
                 "type": "image_url",
                 "image_url": {
                     "url": f"data:image/jpeg;base64,{img.base64_data}",
-                    "detail": "high"
+                    "detail": "low"
                 }
             })
 
