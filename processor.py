@@ -1,12 +1,4 @@
-"""
-Обработка результатов классификации от модели.
-
-Объединяет уровни дедупликации (1, 2, 4), выбирает эталонные фото,
-вычисляет минимальную цену, подсчитывает оригиналы.
-
-ПРИМЕЧАНИЕ: Уровень 3 (seller dedup) теперь выполняется ДО модели
-в classifier.py для экономии токенов.
-"""
+"""Обработка результатов классификации от модели."""
 
 import logging
 from collections import defaultdict
@@ -29,31 +21,15 @@ logger = logging.getLogger(__name__)
 @dataclass
 class ProcessingResult:
     """Результат обработки классификации."""
-
-    # Классифицированные объявления
     classified_listings: List[ClassifiedListing] = field(default_factory=list)
-
-    # Группы дубликатов
     duplicate_groups: List[DuplicateGroup] = field(default_factory=list)
-
-    # Уникальные оригиналы (после всей дедупликации)
     unique_original_ids: Set[str] = field(default_factory=set)
-
-    # Статистика
-    avito_count: int = 0  # Всего объявлений от парсера
-    original_count: int = 0  # Уникальных оригиналов
+    avito_count: int = 0
+    original_count: int = 0
     duplicate_groups_count: int = 0
-
-    # Минимальная цена среди оригиналов
     min_price_rub: Optional[int] = None
-
-    # Эталонные фото (бинарные данные)
     reference_photos: List[bytes] = field(default_factory=list)
-
-    # Флаг недостаточно оригиналов (для Orchestrator)
     insufficient_originals: bool = False
-
-    # Предупреждения
     warnings: List[str] = field(default_factory=list)
 
 
@@ -69,14 +45,13 @@ class UnionFind:
             self.parent[x] = x
             self.rank[x] = 0
         if self.parent[x] != x:
-            self.parent[x] = self.find(self.parent[x])  # Path compression
+            self.parent[x] = self.find(self.parent[x])
         return self.parent[x]
 
     def union(self, x: str, y: str) -> None:
         px, py = self.find(x), self.find(y)
         if px == py:
             return
-        # Union by rank
         if self.rank[px] < self.rank[py]:
             px, py = py, px
         self.parent[py] = px
@@ -96,22 +71,8 @@ def classify_listings(
     prepared_data: PreparedData,
 ) -> Dict[str, ClassifiedListing]:
     """@alg: agent-1/classify-listings
-
     Применение результатов классификации к объявлениям.
-
-    Для каждого объявления из ответа модели создаёт ClassifiedListing
-    с информацией is_original, is_new, reason, duplicate_of.
-
-    Также добавляет цену и seller_name из исходных данных.
-
-    Args:
-        model_response: Валидированный ответ модели
-        prepared_data: Исходные данные с объявлениями
-
-    Returns:
-        Dict[avito_item_id -> ClassifiedListing]
     """
-    # Индекс объявлений по ID для быстрого поиска
     listings_index: Dict[str, PreparedListing] = {
         listing.avito_item_id: listing
         for listing in prepared_data.listings_for_model
@@ -121,8 +82,6 @@ def classify_listings(
 
     for result in model_response.listings:
         item_id = result.avito_item_id
-
-        # Получаем исходные данные (если есть)
         original_listing = listings_index.get(item_id)
         price = original_listing.price if original_listing else 0
         seller_name = original_listing.seller_name if original_listing else ""
@@ -137,10 +96,8 @@ def classify_listings(
             seller_name=seller_name,
         )
 
-    # Добавляем объявления без фото как подделки (уже помечены в 2.2)
     for no_photo_id in prepared_data.listings_no_photos:
         if no_photo_id not in classified:
-            # Находим оригинальные данные
             original_listing = listings_index.get(no_photo_id)
             classified[no_photo_id] = ClassifiedListing(
                 avito_item_id=no_photo_id,
@@ -151,11 +108,9 @@ def classify_listings(
                 seller_name=original_listing.seller_name if original_listing else "",
             )
 
-    # Добавляем объявления отфильтрованные по ключевым словам как подделки
     for listing in prepared_data.keyword_rejected_listings:
         item_id = listing.avito_item_id
         if item_id not in classified:
-            # Получаем причину из keyword_rejected
             reason = prepared_data.keyword_rejected.get(item_id, "Keyword filter")
             classified[item_id] = ClassifiedListing(
                 avito_item_id=item_id,
@@ -176,54 +131,24 @@ def detect_visual_duplicates(
     model_response: ModelResponse,
 ) -> Tuple[List[DuplicateGroup], Dict[str, str], List[str]]:
     """@alg: agent-1/detect-visual-duplicates
-
-    Объединение уровней дедупликации в единый граф.
-
-    Уровни (после модели):
-    1. Хеш-дубликаты (из 2.3, в dedup_map.duplicates)
-    2. Визуальные дубликаты (из ответа модели, поле duplicate_of)
-    4. Текстовые дубликаты (из ответа модели, включены в duplicate_of)
-
-    ПРИМЕЧАНИЕ: Уровень 3 (seller dedup) теперь выполняется ДО модели
-    в classifier.py для экономии токенов.
-
-    Алгоритм:
-    1. Инициализировать Union-Find со всеми ID
-    2. Добавить связи хеш-дубликатов
-    3. Добавить связи из duplicate_of (визуальные + текстовые)
-    4. Для каждой группы выбрать оригинал с минимальной ценой
-
-    Валидация duplicate_of:
-    - Если duplicate_of указывает на несуществующий ID — WARNING, игнорируем
-
-    Args:
-        classified: Классифицированные объявления
-        prepared_data: Исходные данные с dedup_map
-        model_response: Ответ модели с duplicate_of
-
-    Returns:
-        Tuple[группы дубликатов, mapping duplicate_id -> original_id, warnings]
+    Объединение уровней дедупликации в единый граф (хеш + визуальные + текстовые).
     """
     uf = UnionFind()
     warnings: List[str] = []
     valid_ids = set(classified.keys())
 
-    # Инициализируем все ID
     for item_id in valid_ids:
         uf.find(item_id)
 
-    # Уровень 1: Хеш-дубликаты (из 2.3)
     for dup_id, orig_id in prepared_data.dedup_map.duplicates.items():
         if dup_id in valid_ids and orig_id in valid_ids:
             uf.union(dup_id, orig_id)
 
-    # Уровень 2 + 4: Визуальные и текстовые дубликаты (из duplicate_of)
     for result in model_response.listings:
         if result.duplicate_of:
             item_id = result.avito_item_id
             dup_of = result.duplicate_of
 
-            # Валидация: проверяем что duplicate_of существует
             if dup_of not in valid_ids:
                 warnings.append(f"Галлюцинация: duplicate_of={dup_of} для {item_id} не существует")
                 logger.warning(f"Hallucinated duplicate_of: {item_id} -> {dup_of}")
@@ -232,22 +157,15 @@ def detect_visual_duplicates(
             if item_id in valid_ids:
                 uf.union(item_id, dup_of)
 
-    # Уровень 3: Seller dedup теперь выполняется ДО модели (в classifier.py)
-    # Здесь ничего не делаем — дубликаты по продавцу уже отфильтрованы
-
-    # Получаем финальные группы
     raw_groups = uf.get_groups()
 
-    # Формируем DuplicateGroup с выбором оригинала (минимальная цена)
     duplicate_groups: List[DuplicateGroup] = []
-    original_mapping: Dict[str, str] = {}  # duplicate_id -> original_id
+    original_mapping: Dict[str, str] = {}
 
     for root, members in raw_groups.items():
         if len(members) == 1:
-            # Нет дубликатов
             continue
 
-        # Сортируем по цене (возрастание), при равенстве — по ID
         sorted_members = sorted(
             members,
             key=lambda x: (classified[x].price, x)
@@ -256,8 +174,7 @@ def detect_visual_duplicates(
         original_id = sorted_members[0]
         duplicate_ids = sorted_members[1:]
 
-        # Определяем источник (для отладки)
-        source = "mixed"  # Обычно смешанный после объединения
+        source = "mixed"
 
         duplicate_groups.append(DuplicateGroup(
             original_id=original_id,
@@ -265,10 +182,8 @@ def detect_visual_duplicates(
             source=source,
         ))
 
-        # Сохраняем mapping
         for dup_id in duplicate_ids:
             original_mapping[dup_id] = original_id
-            # Обновляем original_id в классифицированном объявлении
             classified[dup_id].original_id = original_id
 
     logger.info(
@@ -288,56 +203,25 @@ def select_reference_photos(
     classified: Dict[str, ClassifiedListing],
 ) -> List[bytes]:
     """@alg: agent-1/select-reference-photos
-
-    Выбор эталонных фото из ответа модели.
-
-    Эталонные фото используются для сравнения с eBay.
-    Берутся только из оригиналов (is_original=true).
-
-    ВАЖНО: Reference photos сохраняются в ОРИГИНАЛЬНОМ (несжатом) виде.
-    Сжатие применяется ТОЛЬКО для отправки в модель (agent1-reasoning).
-    Это необходимо для качественного сравнения с eBay в Agent 2.
-
-    Валидация:
-    - avito_item_id должен существовать в входных данных
-    - image_order должен быть валидным
-    - Объявление должно быть оригиналом
-
-    Fallback: ОТКЛЮЧЁН
-    - Если модель вернула пустой массив, не ищем fallback
-    - Пустой результат означает: оригиналов < MIN_ORIGINAL_COUNT или нет валидных фото
-
-    Args:
-        model_response: Ответ модели с reference_photos
-        prepared_data: Исходные данные с фото (включая original_images)
-        classified: Классифицированные объявления
-
-    Returns:
-        Список бинарных данных эталонных фото (НЕСЖАТЫХ)
+    Выбор эталонных фото из ответа модели. Используются ОРИГИНАЛЬНЫЕ (несжатые) изображения.
     """
     reference_photos: List[bytes] = []
     warnings: List[str] = []
 
-    # Используем оригинальные (несжатые) изображения из prepared_data
-    # Это гарантирует качественные reference photos для сравнения с eBay
     photo_index: Dict[Tuple[str, int], bytes] = prepared_data.original_images or {}
 
-    # Обрабатываем reference_photos из ответа модели
     for ref in model_response.reference_photos:
         item_id = ref.avito_item_id
         image_order = ref.image_order
 
-        # Валидация: ID существует?
         if item_id not in classified:
             warnings.append(f"reference_photo: ID {item_id} не существует")
             continue
 
-        # Валидация: это оригинал?
         if not classified[item_id].is_original:
             warnings.append(f"reference_photo: {item_id} не оригинал")
             continue
 
-        # Получаем фото
         key = (item_id, image_order)
         if key not in photo_index:
             warnings.append(f"reference_photo: фото {item_id}/{image_order} не найдено")
@@ -345,11 +229,6 @@ def select_reference_photos(
 
         reference_photos.append(photo_index[key])
 
-    # Fallback ОТКЛЮЧЁН:
-    # Если модель вернула пустой массив, значит либо:
-    # - оригиналов < MIN_ORIGINAL_COUNT (артикул будет отклонён)
-    # - нет валидных фото среди оригиналов
-    # В обоих случаях не нужно искать fallback
     if not reference_photos:
         logger.info(
             "No reference_photos from model "
@@ -368,31 +247,17 @@ def calculate_min_price(
     original_mapping: Dict[str, str],
 ) -> Optional[int]:
     """@alg: agent-1/calculate-min-price
-
-    Вычисление минимальной цены среди оригиналов.
-
-    Считаем только уникальные оригиналы (не дубликаты).
-    Цена в рублях (конвертация в USD делается в storage).
-
-    Args:
-        classified: Классифицированные объявления
-        original_mapping: Mapping дубликатов -> оригиналов
-
-    Returns:
-        Минимальная цена в рублях или None если нет оригиналов
+    Вычисление минимальной цены среди уникальных оригиналов (в рублях).
     """
     min_price: Optional[int] = None
 
     for item_id, cl in classified.items():
-        # Пропускаем не-оригиналы
         if not cl.is_original:
             continue
 
-        # Пропускаем дубликаты (они указывают на другой оригинал)
         if item_id in original_mapping:
             continue
 
-        # Учитываем цену
         if cl.price > 0:
             if min_price is None or cl.price < min_price:
                 min_price = cl.price
@@ -406,33 +271,15 @@ def count_unique_originals(
     original_mapping: Dict[str, str],
 ) -> Tuple[int, int, bool]:
     """@alg: agent-1/count-unique-originals
-
-    Подсчёт уникальных оригиналов после дедупликации.
-
-    avito_count: всего объявлений от парсера
-    original_count: уникальных оригиналов ПОСЛЕ дедупликации
-
-    Проверка порога:
-    - Если original_count < MIN_ORIGINAL_COUNT (5)
-    - Помечаем insufficient_originals = True
-    - Это НЕ REJECT здесь — финальное решение в Orchestrator (5.9)
-
-    Args:
-        classified: Классифицированные объявления
-        original_mapping: Mapping дубликатов -> оригиналов
-
-    Returns:
-        Tuple[avito_count, original_count, insufficient_originals]
+    Подсчёт уникальных оригиналов после дедупликации. Проверка порога MIN_ORIGINAL_COUNT.
     """
     avito_count = len(classified)
     original_count = 0
 
     for item_id, cl in classified.items():
-        # Считаем только оригиналы
         if not cl.is_original:
             continue
 
-        # Пропускаем дубликаты (они указывают на другой оригинал)
         if item_id in original_mapping:
             continue
 
@@ -452,48 +299,27 @@ def process_classification(
     parse_result: ParseResult,
     prepared_data: PreparedData,
 ) -> ProcessingResult:
-    """Полная обработка результатов классификации.
-
-    Объединяет все шаги обработки:
-    1. classify_listings
-    2. detect_visual_duplicates
-    3. count_unique_originals — СНАЧАЛА подсчёт
-    4. calculate_min_price
-    5. select_reference_photos — ПОТОМ выбор фото (только если достаточно оригиналов)
-
-    Args:
-        parse_result: Результат парсинга JSON
-        prepared_data: Исходные данные
-
-    Returns:
-        ProcessingResult с полными результатами
-    """
+    """Полная обработка результатов классификации."""
     model_response = parse_result.model_response
     if model_response is None:
         raise ValueError("model_response is None")
 
     warnings = list(parse_result.warnings)
 
-    # Шаг 1: Классификация
     classified = classify_listings(model_response, prepared_data)
 
-    # Шаг 2: Объединение дубликатов (уровни 1, 2, 4 — без seller, он уже до модели)
     duplicate_groups, original_mapping, dedup_warnings = detect_visual_duplicates(
         classified, prepared_data, model_response
     )
 
-    # Объединяем warnings из parser и dedup
     warnings.extend(dedup_warnings)
 
-    # Шаг 3: СНАЧАЛА подсчёт оригиналов
     avito_count, original_count, insufficient = count_unique_originals(
         classified, original_mapping
     )
 
-    # Шаг 4: Минимальная цена
     min_price_rub = calculate_min_price(classified, original_mapping)
 
-    # Шаг 5: ПОТОМ выбор фото (только если достаточно оригиналов)
     if not insufficient:
         reference_photos = select_reference_photos(
             model_response, prepared_data, classified
@@ -505,7 +331,6 @@ def process_classification(
             f"(count={original_count}, min={AGENT1_MIN_ORIGINAL_COUNT})"
         )
 
-    # Собираем уникальные ID оригиналов
     unique_original_ids = set()
     for item_id, cl in classified.items():
         if cl.is_original and item_id not in original_mapping:

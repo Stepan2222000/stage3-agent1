@@ -1,14 +1,4 @@
-"""
-Сохранение результатов Agent 1 в БД.
-
-Реализует retry для БД операций, конвертацию валют,
-формирование финального Agent1Result.
-
-Сохраняет ВСЕ типы результатов:
-- success: успешная классификация
-- rejected: отклонено по бизнес-правилам
-- error: техническая ошибка
-"""
+"""Сохранение результатов Agent 1 в БД."""
 
 import asyncio
 import json
@@ -33,11 +23,7 @@ logger = logging.getLogger(__name__)
 
 class DBErrorExit(Exception):
     """@alg: agent-1/exit-db-error
-
-    REJECT: ошибка БД после всех retry.
-
-    Артикул отклоняется с причиной "db_error".
-    Данные логируются для диагностики.
+    FATAL: ошибка БД после всех retry.
     """
 
     def __init__(self, smart_article: str, error: str, data_snapshot: Optional[Dict] = None):
@@ -53,17 +39,7 @@ async def _save_with_retry(
     min_price_usd: Optional[Decimal],
     raw_response: Optional[Dict[str, Any]],
 ) -> None:
-    """Сохранение в БД с retry.
-
-    Args:
-        smart_article: Артикул
-        processing_result: Результаты обработки
-        min_price_usd: Цена в USD (уже конвертированная)
-        raw_response: Сырой ответ API (если AGENT1_SAVE_RAW_RESPONSE=True)
-
-    Raises:
-        DBErrorExit: При ошибке после всех retry
-    """
+    """Сохранение в БД с retry."""
     last_error: Optional[Exception] = None
 
     for attempt in range(AGENT1_DB_RETRY_COUNT):
@@ -78,7 +54,6 @@ async def _save_with_retry(
             )
 
             try:
-                # Подготавливаем данные для JSONB
                 details_json = json.dumps([
                     {
                         "avito_item_id": cl.avito_item_id,
@@ -106,7 +81,6 @@ async def _save_with_retry(
                 if AGENT1_SAVE_RAW_RESPONSE and raw_response:
                     raw_response_json = json.dumps(raw_response, ensure_ascii=False)
 
-                # Определяем статус: insufficient_originals -> rejected, иначе success
                 if processing_result.insufficient_originals:
                     status = "rejected"
                     error_category = "business_rule"
@@ -118,7 +92,6 @@ async def _save_with_retry(
                     reject_reason = None
                     error_message = None
 
-                # Upsert в таблицу agent1_results
                 await conn.execute(
                     """
                     INSERT INTO agent1_results (
@@ -187,7 +160,6 @@ async def _save_with_retry(
                 delay = AGENT1_DB_RETRY_BASE_DELAY * (2 ** attempt)
                 await asyncio.sleep(delay)
 
-    # Все retry исчерпаны
     logger.error(f"DB FATAL: {smart_article}, all attempts failed")
     raise DBErrorExit(
         smart_article=smart_article,
@@ -205,42 +177,14 @@ async def save_results(
     raw_response: Optional[Dict[str, Any]] = None,
 ) -> Agent1Result:
     """@alg: agent-1/save-results
-
     Сохранение результатов в БД и формирование Agent1Result.
-
-    Алгоритм:
-    1. Конвертация цены RUB -> USD
-    2. Сохранение в БД (с retry)
-    3. Формирование Agent1Result
-
-    Retry:
-    - 3 попытки (AGENT1_DB_RETRY_COUNT)
-    - Exponential backoff
-
-    При ошибке после всех retry:
-    - REJECT с причиной "db_error"
-    - Логирование данных для диагностики
-
-    Args:
-        smart_article: Артикул
-        processing_result: Результаты обработки
-        raw_response: Сырой ответ API
-
-    Returns:
-        Agent1Result для передачи в Orchestrator
-
-    Raises:
-        DBErrorExit: При ошибке БД
     """
-    # Конвертируем цену в USD
     min_price_usd: Optional[Decimal] = None
     if processing_result.min_price_rub:
         min_price_usd = await convert_price_rub_to_usd(processing_result.min_price_rub)
 
-    # Сохраняем в БД (передаём уже конвертированную цену)
     await _save_with_retry(smart_article, processing_result, min_price_usd, raw_response)
 
-    # Формируем Agent1Result
     return Agent1Result(
         smart_article=smart_article,
         success=True,
@@ -261,27 +205,13 @@ def create_reject_result(
     reject_reason: str,
     raw_response: Optional[Dict[str, Any]] = None,
 ) -> Agent1Result:
-    """Формирование REJECT результата.
-
-    Args:
-        smart_article: Артикул
-        reject_reason: Причина отклонения
-        raw_response: Сырой ответ API (для отладки)
-
-    Returns:
-        Agent1Result с success=False и reject_reason
-    """
+    """Формирование REJECT результата."""
     return Agent1Result(
         smart_article=smart_article,
         success=False,
         reject_reason=reject_reason,
         raw_response=raw_response,
     )
-
-
-# ============================================================================
-# Сохранение reject/error в БД
-# ============================================================================
 
 
 async def save_reject(
@@ -296,24 +226,7 @@ async def save_reject(
     retry_count: int = 0,
     raw_response: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Сохранение reject/error в БД.
-
-    Сохраняет все типы отклонений и ошибок для аналитики.
-
-    Args:
-        smart_article: Артикул
-        status: "rejected" или "error"
-        error_category: data_quality, model_error, external_service, business_rule
-        reject_reason: no_photos, all_filtered_out, api_error и т.д.
-        error_message: Человекочитаемое описание
-        avito_count: Количество объявлений (если известно)
-        filtered_stats: Статистика фильтрации {no_photo, keyword_bu, keyword_replica}
-        error_type: Класс исключения Python
-        retry_count: Количество попыток (для API ошибок)
-        raw_response: Сырой ответ API
-
-    При ошибке БД — сохраняет в файловый fallback.
-    """
+    """Сохранение reject/error в БД."""
     filtered_stats = filtered_stats or {}
     last_error: Optional[Exception] = None
 
@@ -398,7 +311,6 @@ async def save_reject(
                 delay = AGENT1_DB_RETRY_BASE_DELAY * (2 ** attempt)
                 await asyncio.sleep(delay)
 
-    # Все retry исчерпаны — FATAL
     logger.critical(
         f"DB FATAL (reject): {smart_article}, all {AGENT1_DB_RETRY_COUNT} attempts failed. "
         f"Last error: {last_error}"

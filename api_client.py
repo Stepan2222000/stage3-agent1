@@ -1,9 +1,4 @@
-"""
-API клиент для VLM модели (классификация запчастей).
-
-Реализует вызов модели с retry, exponential backoff и семафором.
-Провайдер и модель настраиваются в config.py.
-"""
+"""API клиент для VLM модели (классификация запчастей)."""
 
 import asyncio
 import logging
@@ -31,17 +26,12 @@ from src.stages.agent1.prompt import build_prompt
 
 logger = logging.getLogger(__name__)
 
-# Глобальный семафор для ограничения параллельных вызовов API
 _api_semaphore: Optional[asyncio.Semaphore] = None
 _semaphore_lock = asyncio.Lock()
 
 
 class APIFatalError(Exception):
-    """FATAL: API полностью недоступен после всех retry.
-
-    При этой ошибке программа должна остановиться.
-    Уже обработанные артикулы остаются в БД.
-    """
+    """FATAL: API полностью недоступен после всех retry."""
 
     def __init__(self, message: str, last_error: Optional[Exception] = None):
         self.last_error = last_error
@@ -51,13 +41,12 @@ class APIFatalError(Exception):
 @dataclass
 class APICallResult:
     """Результат вызова API."""
-
     success: bool
-    content: Optional[str] = None  # JSON строка ответа
-    raw_response: Optional[Dict[str, Any]] = None  # Полный ответ для отладки
+    content: Optional[str] = None
+    raw_response: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
-    error_type: Optional[str] = None  # Класс исключения (APITimeoutError, RateLimitError и т.д.)
-    retry_count: int = 0  # Сколько retry было сделано
+    error_type: Optional[str] = None
+    retry_count: int = 0
 
 
 async def _get_api_semaphore() -> asyncio.Semaphore:
@@ -72,13 +61,9 @@ async def _get_api_semaphore() -> asyncio.Semaphore:
 
 
 def _should_retry(error: Exception) -> bool:
-    """Определяет нужно ли делать retry для данной ошибки.
-
-    Retry для: connection errors, timeouts, 429 (rate limit), 500, 503, 504 (server errors)
-    НЕ retry для: 400 (bad request), 403 (forbidden)
-    """
+    """Определяет нужно ли делать retry. Retry для: connection, timeout, 429, 500, 503, 504."""
     if isinstance(error, APIConnectionError):
-        return True  # Ошибки соединения — всегда retry
+        return True
     if isinstance(error, RateLimitError):
         return True
     if isinstance(error, APITimeoutError):
@@ -93,10 +78,7 @@ def _should_retry(error: Exception) -> bool:
 
 
 def _calculate_delay(attempt: int, base_delay: float) -> float:
-    """Вычисляет задержку с exponential backoff и jitter.
-
-    Формула: base_delay * 2^attempt + random jitter (0-1 сек)
-    """
+    """Вычисляет задержку с exponential backoff и jitter."""
     delay = base_delay * (2 ** attempt)
     jitter = random.uniform(0, 1)
     return delay + jitter
@@ -104,24 +86,7 @@ def _calculate_delay(attempt: int, base_delay: float) -> float:
 
 async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
     """@alg: agent-1/call-qwen-model
-
-    Вызов VLM API с промптом для классификации.
-
-    Использует OpenAI-совместимый SDK. Провайдер настраивается в config.py.
-    Реализует retry с exponential backoff для ошибок 429/500/503/504.
-    Семафор ограничивает параллельные вызовы.
-
-    При полной недоступности API (после всех retry) — FATAL.
-    Программа останавливается, текущий артикул не считается REJECT.
-
-    Args:
-        prepared_data: Подготовленные данные с объявлениями и фото
-
-    Returns:
-        APICallResult с JSON ответом или ошибкой
-
-    Raises:
-        APIFatalError: Если API недоступен после всех retry
+    Вызов VLM API с retry. При недоступности — FATAL.
     """
     semaphore = await _get_api_semaphore()
 
@@ -132,24 +97,20 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
             f"{prepared_data.total_images} фото"
         )
 
-        # Формируем промпт
         prompt_messages = build_prompt(prepared_data)
         messages = prompt_messages.to_messages_list()
 
-        # Создаём клиент с правильными таймаутами
-        # AGENT1_TIMEOUT используется для read (ожидание ответа модели)
-        # write увеличен для отправки больших payload с изображениями
         timeout = httpx.Timeout(
-            connect=30.0,                    # 30 сек на подключение
-            read=float(AGENT1_TIMEOUT),      # 300 сек на ожидание ответа
-            write=120.0,                     # 2 мин на отправку данных
-            pool=60.0                        # пул соединений
+            connect=30.0,
+            read=float(AGENT1_TIMEOUT),
+            write=120.0,
+            pool=60.0
         )
         client = AsyncOpenAI(
             api_key=VLM_API_KEY,
             base_url=VLM_BASE_URL,
             timeout=timeout,
-            max_retries=0,  # Отключаем внутренние retry SDK, используем наши
+            max_retries=0,
         )
 
         last_error: Optional[Exception] = None
@@ -159,19 +120,15 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
             try:
                 logger.debug(f"API attempt {attempt + 1}/{AGENT1_RETRY_COUNT + 1}")
 
-                # JSON формат запрашивается в system prompt
-                # (response_format не поддерживается Qwen2.5-VL-7B)
                 response = await client.chat.completions.create(
                     model=AGENT1_MODEL,
                     messages=messages,
                     temperature=AGENT1_TEMPERATURE,
                     max_tokens=AGENT1_MAX_TOKENS,
                     top_p=AGENT1_TOP_P,
-                    # OpenRouter: указываем провайдера Nebius Token Factory
                     extra_body={"provider": {"order": ["Nebius"]}},
                 )
 
-                # Проверка на пустой choices (content filter провайдера)
                 if not response.choices:
                     logger.warning(
                         f"API returned empty choices: {prepared_data.smart_article} "
@@ -194,10 +151,8 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
                         retry_count=retry_count,
                     )
 
-                # Успешный ответ
                 content = response.choices[0].message.content
 
-                # Проверка на пустой контент (возможна фильтрация провайдером)
                 if not content or not content.strip():
                     total_tokens = response.usage.total_tokens if response.usage else 0
                     logger.warning(
@@ -255,7 +210,6 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
                     f"attempt={attempt + 1}, error={error_type}: {error_msg}"
                 )
 
-                # Проверяем нужно ли retry
                 if not _should_retry(e):
                     logger.error(
                         f"API error not retryable: {error_type}, "
@@ -268,14 +222,12 @@ async def call_qwen_model(prepared_data: PreparedData) -> APICallResult:
                         retry_count=retry_count,
                     )
 
-                # Если есть ещё попытки — ждём и retry
                 if attempt < AGENT1_RETRY_COUNT:
                     delay = _calculate_delay(attempt, AGENT1_RETRY_BASE_DELAY)
                     logger.info(f"Retry in {delay:.1f}s...")
                     await asyncio.sleep(delay)
                     retry_count += 1
 
-        # Все retry исчерпаны — FATAL
         logger.critical(
             f"API FATAL: {prepared_data.smart_article}, "
             f"all {AGENT1_RETRY_COUNT + 1} attempts failed"

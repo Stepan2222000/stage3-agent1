@@ -8,6 +8,7 @@ from src.config import (
     AGENT1_MAX_REFERENCE_PHOTOS,
     AGENT1_MIN_ORIGINAL_COUNT,
     AGENT1_MIN_REFERENCE_PHOTOS,
+    OEM_BRANDS,
 )
 from src.models.agent1 import PreparedData
 
@@ -26,18 +27,24 @@ class PromptMessages:
 
 def _build_classification_criteria() -> str:
     """@alg: agent1-reasoning/classification-criteria"""
-    return """
+    # Формируем отсортированный список OEM брендов из конфига
+    brands_list = ", ".join(sorted(OEM_BRANDS))
+
+    return f"""
 ## Критерии классификации
 
 ### ОРИГИНАЛ (is_original: true) — ВСЕ условия:
-1. Упаковка/маркировка OEM-производителя (Toyota, Denso, Bosch, NGK, Aisin и др.)
+1. Упаковка/маркировка OEM-производителя (см. список ниже)
 2. Признаки оригинала (качество, маркировка на детали)
 3. НОВОЕ состояние (не б/у, не refurbished)
+
+### Валидные OEM бренды:
+{brands_list}
 
 ### ПОДДЕЛКА (is_original: false) — ЛЮБОЙ признак:
 - Маркетинговое фото (белый фон, рекламный текст, водяные знаки)
 - Б/У / Refurbished / Восстановленное
-- Aftermarket бренд
+- Aftermarket бренд (НЕ из списка выше)
 - Безымянная коробка без маркировки
 - Дефекты: сколы, царапины, размытая маркировка
 
@@ -206,11 +213,9 @@ def build_user_prompt(prepared_data: PreparedData) -> List[Dict[str, Any]]:
     for idx, listing in enumerate(prepared_data.listings_for_model, 1):
         desc = listing.description[:500] + '...' if len(listing.description) > 500 else listing.description
 
-        # Формируем характеристики
         chars_text = ""
         if listing.characteristics:
             chars = listing.characteristics
-            # Если строка — парсим JSON
             if isinstance(chars, str):
                 import json
                 try:
